@@ -3,288 +3,486 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Главное меню, вход, админка и чат</title>
+  <title>OmeniAi</title>
   <style>
     * { box-sizing: border-box; font-family: Arial, sans-serif; }
-    body { margin: 0; background: #0f172a; color: #f8fafc; }
-    .app { display: flex; min-height: 100vh; }
-
-    /* Главное меню */
-    .sidebar {
-      width: 250px; background: #1e293b; padding: 20px;
-      display: flex; flex-direction: column; gap: 12px; border-right: 1px solid #334155;
-    }
-    .menu-btn {
-      width: 100%; padding: 10px 12px; border: none; border-radius: 8px;
-      background: #334155; color: #fff; text-align: left; cursor: pointer;
-    }
-    .menu-btn:hover, .menu-btn.active { background: #2563eb; }
-    .admin-btn { background: #7c2d12; }
-    .admin-btn:hover, .admin-btn.active { background: #ea580c; }
-
-    /* Контент */
-    .main { flex: 1; padding: 24px; display: flex; flex-direction: column; gap: 16px; }
-    .card {
-      background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px;
-    }
+    body { margin: 0; background: #0b1120; color: #f8fafc; min-height: 100vh; }
     .hidden { display: none !important; }
 
-    /* Чат и поля ввода */
-    .messages {
-      height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
-      padding: 12px; background: #0f172a; border-radius: 8px; border: 1px solid #334155;
+    /* Стартовый экран по центру */
+    .welcome-screen {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+      text-align: center;
+      gap: 18px;
     }
-    .msg { padding: 10px 12px; border-radius: 8px; max-width: 80%; white-space: pre-line; }
+    .logo-badge {
+      width: 78px;
+      height: 78px;
+      border-radius: 22px;
+      background: linear-gradient(135deg, #2563eb, #7c3aed);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 32px;
+      font-weight: 700;
+      box-shadow: 0 12px 30px rgba(37, 99, 235, 0.35);
+    }
+    .welcome-title { margin: 0; font-size: 32px; }
+    .welcome-sub { margin: 0; color: #94a3b8; max-width: 420px; font-size: 15px; }
+
+    .auth-box {
+      width: 100%;
+      max-width: 390px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      text-align: left;
+    }
+    .btn {
+      width: 100%;
+      padding: 11px 14px;
+      border: none;
+      border-radius: 10px;
+      background: #2563eb;
+      color: #fff;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    .btn:hover { background: #1d4ed8; }
+    .btn.secondary { background: #334155; }
+    .btn.secondary:hover { background: #475569; }
+    .btn.google { background: #dc2626; }
+    .btn.google:hover { background: #b91c1c; }
+    .btn.alt { background: #0f766e; }
+    .btn.alt:hover { background: #0d9488; }
+
+    .input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #fff;
+      font-size: 15px;
+    }
+
+    /* Основное приложение после входа и ввода имени */
+    .app {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    .topbar {
+      background: #1e293b;
+      border-bottom: 1px solid #334155;
+      padding: 12px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .nav-group { display: flex; flex-wrap: wrap; gap: 8px; }
+    .nav-btn {
+      padding: 8px 12px;
+      border: none;
+      border-radius: 8px;
+      background: #334155;
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .nav-btn.active { background: #2563eb; }
+    .nav-btn.admin { background: #9a3412; }
+    .user-chip { font-size: 13px; color: #cbd5e1; }
+
+    .container {
+      width: 100%;
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 16px 14px 28px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 16px;
+    }
+
+    /* Чат */
+    .ai-banner {
+      text-align: center;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      border-radius: 12px;
+      background: #0f172a;
+      border: 1px solid #3b82f6;
+      color: #e2e8f0;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    .messages {
+      min-height: 240px;
+      max-height: 52vh;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      background: #0f172a;
+      border-radius: 12px;
+      border: 1px solid #334155;
+    }
+    .msg {
+      padding: 10px 12px;
+      border-radius: 10px;
+      max-width: 88%;
+      white-space: pre-line;
+      word-break: break-word;
+      font-size: 14px;
+      line-height: 1.4;
+    }
     .msg.user { background: #2563eb; align-self: flex-end; }
+    .msg.ai { background: #1e293b; border: 1px solid #334155; align-self: flex-start; }
+    .msg.center-ai {
+      background: #172554;
+      border: 1px solid #3b82f6;
+      align-self: center;
+      text-align: center;
+      max-width: 95%;
+      font-weight: 600;
+    }
     .msg.system {
-      background: #3f3f46; color: #fde047; align-self: center;
-      font-size: 13px; border: 1px dashed #eab308;
+      background: #3f3f46;
+      color: #fde047;
+      align-self: center;
+      font-size: 12px;
+      border: 1px dashed #eab308;
     }
 
     .composer { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
     textarea.msg-input {
-      width: 100%; min-height: 54px; max-height: 54px; resize: none;
-      padding: 8px 10px; border-radius: 8px; border: 1px solid #475569;
-      background: #0f172a; color: #fff; line-height: 1.35;
+      width: 100%;
+      min-height: 56px;
+      max-height: 56px;
+      resize: none;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #fff;
+      line-height: 1.35;
+      font-size: 14px;
     }
     input.sys-input {
-      width: 100%; height: 36px; padding: 6px 10px; border-radius: 8px;
-      border: 1px solid #a16207; background: #1c1917; color: #fde047;
+      width: 100%;
+      height: 38px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      border: 1px solid #a16207;
+      background: #1c1917;
+      color: #fde047;
+      font-size: 14px;
     }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input.auth-input {
-      padding: 9px 12px; border-radius: 8px; border: 1px solid #475569;
-      background: #0f172a; color: #fff;
-    }
-    .btn {
-      padding: 9px 14px; border: none; border-radius: 8px;
-      background: #2563eb; color: #fff; cursor: pointer;
-    }
-    .btn.secondary { background: #475569; }
-    .btn.google { background: #dc2626; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .row .btn { flex: 1; min-width: 120px; }
   </style>
 </head>
 <body>
-<div class="app">
-  <!-- Главное меню -->
-  <aside class="sidebar">
-    <h3>Главное меню</h3>
-    <button class="menu-btn active" onclick="showTab('home', this)">Главная</button>
-    <button class="menu-btn" onclick="showTab('chat', this)">Чат (2 строки + системная)</button>
-    <button class="menu-btn" onclick="showTab('auth', this)">Вход / Регистрация</button>
-    <button id="adminNavBtn" class="menu-btn admin-btn hidden" onclick="showTab('admin', this)">
-      Админ-панель
-    </button>
 
-    <div style="margin-top:auto; font-size: 13px; color: #cbd5e1;">
-      <div>Статус: <strong id="userStatus">Гость</strong></div>
-      <div id="userRoleLabel" style="margin-top:4px; color:#94a3b8;">Роль: guest</div>
+  <!-- 1. СТАРТОВЫЙ ЭКРАН: логотип, "Приветствую" и кнопки входа/регистрации -->
+  <section id="welcomeScreen" class="welcome-screen">
+    <div class="logo-badge">AI</div>
+    <h1 class="welcome-title">Приветствую</h1>
+    <p class="welcome-sub">Выбери способ входа или регистрации, чтобы продолжить.</p>
+
+    <div id="choiceButtons" class="auth-box">
+      <button class="btn" onclick="openEmailForm('register')">Зарегистрироваться</button>
+      <button class="btn secondary" onclick="openEmailForm('login')">Войти</button>
+      <button class="btn google" onclick="startGoogleLogin()">Войти через Google</button>
+      <button class="btn alt" onclick="startQuickCodeLogin()">Войти по коду / быстро</button>
     </div>
-  </aside>
 
-  <!-- Разделы -->
-  <main class="main">
-    <!-- Главная -->
-    <section id="tab-home" class="card">
-      <h2>Главное меню</h2>
-      <p>Выбери раздел слева: войди через почту или Google, перейди в чат или открой админ-панель.</p>
-      <p style="color:#94a3b8; font-size:14px;">
-        Для теста админки при входе через почту укажи <code>admin@test.ru</code> — выдаст роль <code>admin</code>.
-      </p>
-    </section>
+    <!-- Форма почты / регистрации -->
+    <form id="emailForm" class="auth-box hidden" onsubmit="handleEmailSubmit(event)">
+      <h3 id="emailFormTitle" style="margin:0;">Вход по почте</h3>
+      <input id="emailInput" class="input" type="email" placeholder="Введите вашу почту" required />
+      <input id="passwordInput" class="input" type="password" placeholder="Введите пароль" required />
+      <button class="btn" type="submit">Продолжить</button>
+      <button type="button" class="btn secondary" onclick="backToChoice()">Назад</button>
+    </form>
 
-    <!-- Чат -->
-    <section id="tab-chat" class="card hidden">
-      <h2>Чат</h2>
-      <div id="messagesBox" class="messages"></div>
+    <!-- 2. ЭКРАН ЗАПРОСА ИМЕНИ после почты/входа -->
+    <form id="nameForm" class="auth-box hidden" onsubmit="handleNameSubmit(event)">
+      <h3 style="margin:0;">Ваше имя</h3>
+      <p style="margin:0; color:#94a3b8; font-size:13px;">Как ИИ должен называть вас?</p>
+      <input id="nameInput" class="input" type="text" placeholder="Например: Лев" required />
+      <button class="btn" type="submit">Отправить</button>
+    </form>
+  </section>
 
-      <div class="composer">
-        <!-- Поле ввода на 2 строки -->
-        <textarea
-          id="messageInput"
-          class="msg-input"
-          rows="2"
-          placeholder="Напиши сообщение (до 2 строк)..."
-          onkeydown="handleMessageKey(event)"
-        ></textarea>
+  <!-- 3. ОСНОВНОЕ ПРИЛОЖЕНИЕ ПОСЛЕ ВВОДА ИМЕНИ -->
+  <div id="mainApp" class="app hidden">
+    <header class="topbar">
+      <div class="nav-group">
+        <button class="nav-btn active" data-tab="chat" onclick="switchTab('chat', this)">Чат</button>
+        <button class="nav-btn" data-tab="menu" onclick="switchTab('menu', this)">Главное меню</button>
+        <button id="adminTabBtn" class="nav-btn admin hidden" data-tab="admin" onclick="switchTab('admin', this)">Админ-панель</button>
+      </div>
+      <div class="user-chip">
+        Имя: <strong id="headerName">—</strong> · <span id="headerRole">user</span>
+      </div>
+    </header>
 
-        <!-- Системное сообщение в 1 строку -->
-        <input
-          id="systemInput"
-          class="sys-input"
-          type="text"
-          placeholder="Системное сообщение (в 1 строку, необязательно)..."
-          onkeydown="handleSystemKey(event)"
-        />
+    <main class="container">
+      <!-- ЧАТ -->
+      <section id="tab-chat" class="card">
+        <div id="aiCenterGreeting" class="ai-banner">Приветствую! Начнём?</div>
+        <div id="messagesBox" class="messages"></div>
 
-        <div class="row">
-          <button class="btn" onclick="sendCompositeMessage()">Отправить</button>
-          <button class="btn secondary" onclick="clearChat()">Очистить</button>
+        <div class="composer">
+          <!-- Обычное сообщение: до 2 строк -->
+          <textarea
+            id="msgInput"
+            class="msg-input"
+            rows="2"
+            placeholder="Напиши сообщение (до 2 строк)..."
+            onkeydown="onMsgKey(event)"
+          ></textarea>
+
+          <!-- Системное сообщение: 1 строка -->
+          <input
+            id="sysInput"
+            class="sys-input"
+            type="text"
+            placeholder="Системное сообщение (1 строка, необязательно)..."
+            onkeydown="onSysKey(event)"
+          />
+
+          <div class="row">
+            <button class="btn" onclick="sendMessage()">Отправить</button>
+            <button class="btn secondary" onclick="clearChat()">Очистить</button>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- Вход и регистрация -->
-    <section id="tab-auth" class="card hidden">
-      <h2>Вход и регистрация</h2>
-      <div class="row" style="margin-bottom: 12px;">
-        <button class="btn secondary" onclick="setAuthMode('login')">Вход</button>
-        <button class="btn secondary" onclick="setAuthMode('register')">Регистрация</button>
-      </div>
-
-      <form id="authForm" onsubmit="submitEmailAuth(event)" class="row">
-        <input id="authEmail" class="auth-input" type="email" placeholder="Почта (email)" required />
-        <input id="authPassword" class="auth-input" type="password" placeholder="Пароль" required />
-        <button id="authSubmitBtn" class="btn" type="submit">Войти через почту</button>
-      </form>
-
-      <div style="margin-top: 16px;">
-        <button class="btn google" onclick="loginWithGoogleDemo()">Войти / зарегистрироваться через Google</button>
-        <div style="font-size:12px; color:#94a3b8; margin-top:6px;">
-          * Демо-кнопка для проверки UI; для реального входа подключается Google Identity Services + проверка токена на бэкенде.
+      <!-- ГЛАВНОЕ МЕНЮ -->
+      <section id="tab-menu" class="card hidden">
+        <h2 style="margin-top:0;">Главное меню</h2>
+        <p>Пользователь: <strong id="menuUserName">—</strong></p>
+        <p>Почта / способ входа: <strong id="menuUserEmail">—</strong></p>
+        <div class="row" style="margin-top:14px;">
+          <button class="btn" onclick="changeNameFromMenu()">Изменить имя</button>
+          <button class="btn secondary" onclick="logoutToStart()">Выйти на главный экран</button>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- Админ-панель -->
-    <section id="tab-admin" class="card hidden">
-      <h2>Админ-панель</h2>
-      <p>Доступ разрешён только пользователям с ролью <strong>admin</strong>.</p>
-      <div class="row">
-        <button class="btn" onclick="addSystemAnnouncement()">Отправить системное объявление в чат</button>
-        <button class="btn secondary" onclick="logoutUser()">Выйти из аккаунта</button>
-      </div>
-    </section>
-  </main>
-</div>
+      <!-- АДМИН-ПАНЕЛЬ -->
+      <section id="tab-admin" class="card hidden">
+        <h2 style="margin-top:0;">Админ-панель</h2>
+        <p>Панель администратора доступна для аккаунта с ролью <strong>admin</strong>.</p>
+        <button class="btn" onclick="sendAdminSystemNote()">Отправить системное объявление в чат</button>
+      </section>
+    </main>
+  </div>
 
-<script>
-  let authMode = 'login';
-  let currentUser = null;
+  <script>
+    let authMode = 'login';
+    let sessionData = {
+      email: '',
+      provider: '',
+      name: '',
+      role: 'user'
+    };
 
-  function showTab(tabName, btnEl) {
-    if (tabName === 'admin' && (!currentUser || currentUser.role !== 'admin')) {
-      alert('Нет доступа к админ-панели. Войдите под администратором.');
-      return;
+    function openEmailForm(mode) {
+      authMode = mode;
+      document.getElementById('choiceButtons').classList.add('hidden');
+      document.getElementById('emailForm').classList.remove('hidden');
+      document.getElementById('emailFormTitle').textContent =
+        mode === 'register' ? 'Регистрация по почте' : 'Вход по почте';
     }
-    document.querySelectorAll('section[id^="tab-"]').forEach(sec => sec.classList.add('hidden'));
-    document.getElementById('tab-' + tabName).classList.remove('hidden');
 
-    document.querySelectorAll('.menu-btn').forEach(b => b.classList.remove('active'));
-    if (btnEl) btnEl.classList.add('active');
-  }
+    function backToChoice() {
+      document.getElementById('emailForm').classList.add('hidden');
+      document.getElementById('choiceButtons').classList.remove('hidden');
+    }
 
-  function setAuthMode(mode) {
-    authMode = mode;
-    document.getElementById('authSubmitBtn').textContent =
-      mode === 'login' ? 'Войти через почту' : 'Зарегистрироваться через почту';
-  }
+    function goToNameStep(email, provider) {
+      const cleanEmail = (email || '').trim().toLowerCase();
+      sessionData.email = cleanEmail;
+      sessionData.provider = provider;
+      sessionData.role = cleanEmail === 'admin@test.ru' ? 'admin' : 'user';
 
-  function applySession(user) {
-    currentUser = user;
-    const statusEl = document.getElementById('userStatus');
-    const roleEl = document.getElementById('userRoleLabel');
-    const adminBtn = document.getElementById('adminNavBtn');
+      document.getElementById('choiceButtons').classList.add('hidden');
+      document.getElementById('emailForm').classList.add('hidden');
+      document.getElementById('nameForm').classList.remove('hidden');
+      document.getElementById('nameInput').focus();
+    }
 
-    if (user) {
-      statusEl.textContent = `${user.email} (${user.provider})`;
-      roleEl.textContent = `Роль: ${user.role}`;
-      if (user.role === 'admin') {
-        adminBtn.classList.remove('hidden');
-      } else {
-        adminBtn.classList.add('hidden');
+    function handleEmailSubmit(e) {
+      e.preventDefault();
+      const email = document.getElementById('emailInput').value.trim();
+      goToNameStep(email, authMode === 'register' ? 'email-register' : 'email-login');
+    }
+
+    function startGoogleLogin() {
+      // Для настоящего OAuth сюда подключается Google Identity Services и проверка credential на сервере
+      goToNameStep('google-user@gmail.com', 'google');
+    }
+
+    function startQuickCodeLogin() {
+      goToNameStep('quick-user@local', 'quick-code');
+    }
+
+    function handleNameSubmit(e) {
+      e.preventDefault();
+      const enteredName = document.getElementById('nameInput').value.trim();
+      if (!enteredName) return;
+      enterAppWithName(enteredName);
+    }
+
+    function enterAppWithName(name) {
+      sessionData.name = name;
+
+      document.getElementById('headerName').textContent = name;
+      document.getElementById('headerRole').textContent = sessionData.role;
+      document.getElementById('menuUserName').textContent = name;
+      document.getElementById('menuUserEmail').textContent = `${sessionData.email} (${sessionData.provider})`;
+
+      const adminBtn = document.getElementById('adminTabBtn');
+      adminBtn.classList.toggle('hidden', sessionData.role !== 'admin');
+
+      const greetingText = `Приветствую, ${name}! Начнём?`;
+      document.getElementById('aiCenterGreeting').textContent = greetingText;
+
+      document.getElementById('welcomeScreen').classList.add('hidden');
+      document.getElementById('mainApp').classList.remove('hidden');
+      switchTab('chat');
+
+      const box = document.getElementById('messagesBox');
+      if (!box.dataset.greetedFor || box.dataset.greetedFor !== name) {
+        box.innerHTML = '';
+        appendBubble(greetingText, 'center-ai');
+        box.dataset.greetedFor = name;
       }
-    } else {
-      statusEl.textContent = 'Гость';
-      roleEl.textContent = 'Роль: guest';
-      adminBtn.classList.add('hidden');
-    }
-  }
-
-  function submitEmailAuth(e) {
-    e.preventDefault();
-    const email = document.getElementById('authEmail').value.trim().toLowerCase();
-    const role = email === 'admin@test.ru' ? 'admin' : 'user';
-    applySession({ email, role, provider: authMode === 'login' ? 'email-login' : 'email-register' });
-    alert(`Успешно (${authMode === 'login' ? 'вход' : 'регистрация'}). Роль: ${role}`);
-  }
-
-  function loginWithGoogleDemo() {
-    applySession({ email: 'user.google@gmail.com', role: 'user', provider: 'google' });
-    alert('Выполнен вход через Google (демо).');
-  }
-
-  function logoutUser() {
-    applySession(null);
-    const homeBtn = document.querySelector('.menu-btn');
-    showTab('home', homeBtn);
-  }
-
-  // Максимум 2 строки для обычного сообщения
-  function handleMessageKey(e) {
-    const el = e.target;
-    const lines = el.value.split('\n');
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      sendCompositeMessage();
-      return;
-    }
-    if (e.key === 'Enter' && lines.length >= 2) {
-      e.preventDefault();
-    }
-  }
-
-  // Системное сообщение — строго в 1 строку
-  function handleSystemKey(e) {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      sendCompositeMessage();
-    }
-  }
-
-  function appendMessage(text, type) {
-    const box = document.getElementById('messagesBox');
-    const div = document.createElement('div');
-    div.className = 'msg ' + type;
-    div.textContent = text;
-    box.appendChild(div);
-    box.scrollTop = box.scrollHeight;
-  }
-
-  function sendCompositeMessage() {
-    const msgInput = document.getElementById('messageInput');
-    const sysInput = document.getElementById('systemInput');
-
-    const twoLines = msgInput.value
-      .split('\n')
-      .slice(0, 2)
-      .join('\n')
-      .trim();
-
-    const oneLineSys = sysInput.value.replace(/[\r\n]+/g, ' ').trim();
-
-    if (!twoLines && !oneLineSys) return;
-
-    if (oneLineSys) {
-      appendMessage(`[SYSTEM] ${oneLineSys}`, 'system');
-    }
-    if (twoLines) {
-      appendMessage(twoLines, 'user');
     }
 
-    msgInput.value = '';
-    sysInput.value = '';
-  }
+    function switchTab(tabName, btnEl) {
+      if (tabName === 'admin' && sessionData.role !== 'admin') return;
+      ['chat', 'menu', 'admin'].forEach(t => {
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== tabName);
+      });
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+      const targetBtn = btnEl || document.querySelector(`.nav-btn[data-tab="${tabName}"]`);
+      if (targetBtn) targetBtn.classList.add('active');
+    }
 
-  function addSystemAnnouncement() {
-    appendMessage('[SYSTEM] Администратор обновил настройки сервера.', 'system');
-    const chatBtn = document.querySelectorAll('.menu-btn')[1];
-    showTab('chat', chatBtn);
-  }
+    function changeNameFromMenu() {
+      document.getElementById('mainApp').classList.add('hidden');
+      document.getElementById('welcomeScreen').classList.remove('hidden');
+      document.getElementById('choiceButtons').classList.add('hidden');
+      document.getElementById('emailForm').classList.add('hidden');
+      document.getElementById('nameForm').classList.remove('hidden');
+      document.getElementById('nameInput').value = sessionData.name || '';
+      document.getElementById('nameInput').focus();
+    }
 
-  function clearChat() {
-    document.getElementById('messagesBox').innerHTML = '';
-  }
-</script>
+    function logoutToStart() {
+      sessionData = { email: '', provider: '', name: '', role: 'user' };
+      document.getElementById('messagesBox').innerHTML = '';
+      delete document.getElementById('messagesBox').dataset.greetedFor;
+      document.getElementById('mainApp').classList.add('hidden');
+      document.getElementById('welcomeScreen').classList.remove('hidden');
+      document.getElementById('nameForm').classList.add('hidden');
+      document.getElementById('emailForm').classList.add('hidden');
+      document.getElementById('choiceButtons').classList.remove('hidden');
+    }
+
+    function onMsgKey(e) {
+      const lines = e.target.value.split('\n');
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+        return;
+      }
+      if (e.key === 'Enter' && lines.length >= 2) {
+        e.preventDefault();
+      }
+    }
+
+    function onSysKey(e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendMessage();
+      }
+    }
+
+    function appendBubble(text, type) {
+      const box = document.getElementById('messagesBox');
+      const div = document.createElement('div');
+      div.className = 'msg ' + type;
+      div.textContent = text;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function sendMessage() {
+      const msgEl = document.getElementById('msgInput');
+      const sysEl = document.getElementById('sysInput');
+
+      const msgText = msgEl.value.split('\n').slice(0, 2).join('\n').trim();
+      const sysText = sysEl.value.replace(/[\r\n]+/g, ' ').trim();
+
+      if (!msgText && !sysText) return;
+
+      if (sysText) appendBubble(`[SYSTEM] ${sysText}`, 'system');
+      if (msgText) appendBubble(`${sessionData.name}: ${msgText}`, 'user');
+
+      msgEl.value = '';
+      sysEl.value = '';
+
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: msgText,
+            system: sysText,
+            user_name: sessionData.name
+          })
+        });
+        const data = await res.json();
+        appendBubble(data.reply || `Принято, ${sessionData.name}.`, 'ai');
+      } catch (err) {
+        appendBubble(`Принято, ${sessionData.name}: ${msgText || sysText}`, 'ai');
+      }
+    }
+
+    function sendAdminSystemNote() {
+      switchTab('chat');
+      appendBubble('[SYSTEM] Объявление администратора: система обновлена.', 'system');
+    }
+
+    function clearChat() {
+      const box = document.getElementById('messagesBox');
+      box.innerHTML = '';
+      if (sessionData.name) {
+        appendBubble(`Приветствую, ${sessionData.name}! Начнём?`, 'center-ai');
+      }
+    }
+  </script>
 </body>
 </html>
