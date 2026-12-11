@@ -4,11 +4,33 @@
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
 """
 import json, os, threading, time, uuid, urllib.error, urllib.request, urllib.parse
+from datetime import datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(HERE, "models.json")
+
+WEEKDAYS_RU = [
+    "понедельник", "вторник", "среда", "четверг",
+    "пятница", "суббота", "воскресенье"
+]
+MONTHS_RU = [
+    "", "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря"
+]
+
+
+def now_context() -> str:
+    now = datetime.now()
+    wd = WEEKDAYS_RU[now.weekday()]
+    mo = MONTHS_RU[now.month]
+    return f"Текущая дата и время: {now.day} {mo} {now.year} г. ({wd}), {now.strftime('%H:%M')}."
+
+
+def with_now(system: str) -> str:
+    nc = now_context()
+    return f"{nc}\n{system}".strip() if system else nc
 
 
 def T(name, provider, mid, **kw):
@@ -114,22 +136,23 @@ def post(url, headers, body):
 
 
 def ask(m, system, prompt):
+    sys_full = with_now(system)
     p, key = m["provider"], os.environ.get(KEYS.get(m["provider"], ""), "")
     if p == "anthropic":
         d = post("https://api.anthropic.com/v1/messages",
                  {"x-api-key": key, "anthropic-version": "2023-06-01"},
-                 {"model": m["id"], "max_tokens": 2000, "system": system,
+                 {"model": m["id"], "max_tokens": 2000, "system": sys_full,
                   "messages": [{"role": "user", "content": prompt}]})
         return "".join(b.get("text", "") for b in d["content"])
     if p == "gemini":
         url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (
             urllib.parse.quote(m["id"]), key)
-        d = post(url, {}, {"systemInstruction": {"parts": [{"text": system}]},
+        d = post(url, {}, {"systemInstruction": {"parts": [{"text": sys_full}]},
                            "contents": [{"role": "user", "parts": [{"text": prompt}]}]})
         return "".join(x.get("text", "") for x in d["candidates"][0]["content"]["parts"])
     base = m.get("base_url") or BASES[p]
     d = post(base + "/chat/completions", {"Authorization": "Bearer " + key},
-             {"model": m["id"], "messages": [{"role": "system", "content": system},
+             {"model": m["id"], "messages": [{"role": "system", "content": sys_full},
                                              {"role": "user", "content": prompt}]})
     return d["choices"][0]["message"]["content"]
 
@@ -197,7 +220,7 @@ def safe(m, system, prompt):
 
 def mkbase(history, task):
     ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-6:])
-    return "Контекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
+    return f"{now_context()}\nКонтекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
 
 
 def make_images(job, task, names):
