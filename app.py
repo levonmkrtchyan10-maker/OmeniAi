@@ -552,9 +552,11 @@ textarea:focus{border-color:var(--ac)}
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-function md(s){s=esc(s);const k=[];
- s=s.replace(/```[\w-]*\n?([\s\S]*?)```/g,(_,c)=>{k.push(c);return "\u0000"+(k.length-1)+"\u0000"});
- s=s.replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
+function md(s){s=esc(s);const k=[],bt=String.fromCharCode(96);
+ const fenceRe=new RegExp(bt+bt+bt+'[\\w-]*\\n?([\\s\\S]*?)'+bt+bt+bt,'g');
+ const codeRe=new RegExp(bt+'([^'+bt+'\\n]+)'+bt,'g');
+ s=s.replace(fenceRe,(_,c)=>{k.push(c);return "\u0000"+(k.length-1)+"\u0000"});
+ s=s.replace(codeRe,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
  s=s.replace(/^#{1,3} (.+)\n?/gm,'<h4>$1</h4>').replace(/^[-*] (.+)\n?/gm,'<li>$1</li>');
  s=s.replace(/(<li>[^\n]*?<\/li>)+/g,m=>'<ul>'+m+'</ul>');
  return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>'<pre><code>'+k[i]+'</code></pre>')}
