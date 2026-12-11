@@ -202,9 +202,26 @@ def safe(m, system, prompt, job=None):
     return "[ошибка: у всех моделей закончились лимиты]", None
 
 
-def mkbase(history, task):
+def format_attachments(attachments):
+    if not attachments:
+        return ""
+    parts = []
+    for a in attachments[:8]:
+        name = str(a.get("name") or "file")
+        kind = str(a.get("kind") or "file")
+        size = int(a.get("size") or 0)
+        text = str(a.get("text") or "").strip()
+        if text:
+            parts.append(f"[{kind}: {name}, {size} B]\n{text[:4000]}")
+        else:
+            parts.append(f"[{kind}: {name}, {size} B]")
+    return "\n\nПрикреплённые материалы:\n" + "\n---\n".join(parts)
+
+
+def mkbase(history, task, attachments=None):
     ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-6:])
-    return "Контекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
+    att = format_attachments(attachments)
+    return "Контекст диалога:\n%s\n\nЗадача пользователя: %s%s" % (ctx or "(нет)", task, att)
 
 
 LANG_NAMES = {
@@ -220,7 +237,7 @@ def lang_label(lang):
     return LANG_NAMES.get(lang or "ru", "русском")
 
 
-def make_images(job, task, names, lang="ru"):
+def make_images(job, task, names, lang="ru", attachments=None):
     models = [m for m in load() if m["name"] in names and has_key(m) and m.get("kind") == "image"]
     if not models:
         job["final"] = "Генератор картинок не подключён."
@@ -228,10 +245,10 @@ def make_images(job, task, names, lang="ru"):
         return
     texts = [x for x in load() if has_key(x) and x.get("kind", "text") == "text"]
     enh = next((x for x in texts if x["name"] == "Claude Haiku 5.5"), None) or (texts[0] if texts else None)
-    prompt = task
+    prompt = task + format_attachments(attachments)
     if enh and not cancelled(job):
         t = safe(enh, "Преврати запрос в один подробный промпт для генератора изображений на английском "
-                      "(сюжет, стиль, свет, композиция). Верни только промпт.", task, job)[0]
+                      "(сюжет, стиль, свет, композиция). Верни только промпт.", prompt, job)[0]
         if t and not t.startswith("[ошибка") and not t.startswith("[остановлено"):
             prompt = t
     if cancelled(job):
@@ -259,7 +276,7 @@ def pick(models, prefs):
     return next((m for p in prefs for m in models if m["name"] == p), None) or (models[0] if models else None)
 
 
-def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru"):
+def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None):
     try:
         if cancelled(job):
             job["done"] = True
@@ -269,35 +286,35 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         imgs = [m["name"] for m in allm if has_key(m) and m.get("kind") == "image"]
         fm = next((m for m in keyed if m["name"] == fast), None) or pick(keyed, FAST_PREF)
         if mode == "auto" and fm:
-            v = safe(fm, CLASSIFY, task, job)[0].upper()
+            v = safe(fm, CLASSIFY, task + format_attachments(attachments), job)[0].upper()
             if cancelled(job):
                 job["done"] = True
                 return
             mode = "image" if "IMAGE" in v else "council" if "COMPLEX" in v else "fast"
         if mode == "image":
-            return make_images(job, task, names or imgs[:3], lang)
+            return make_images(job, task, names or imgs[:3], lang, attachments)
         if not keyed:
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
             job["done"] = True
             return
         lname = lang_label(lang)
         if mode == "fast" and fm:
-            out = safe(fm, f"Отвечай точно и кратко на {lname} языке.", mkbase(history, task), job)[0]
+            out = safe(fm, f"Отвечай точно и кратко на {lname} языке.", mkbase(history, task, attachments), job)[0]
             job["final"] = "" if cancelled(job) else out
             job["done"] = True
             return
         part = names or [m["name"] for m in keyed[:COUNCIL_MAX]]
-        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, lang)
+        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, lang, attachments)
     except Exception as e:
         job["final"] = "Ошибка: %s" % str(e)[:200]
         job["done"] = True
 
 
-def council(job, task, history, names, editor, rounds, lang="ru"):
+def council(job, task, history, names, editor, rounds, lang="ru", attachments=None):
     ev = job["events"]
     models = [m for m in load() if m["name"] in names and has_key(m)]
     job["names"] = [m["name"] for m in models]
-    base = mkbase(history, task)
+    base = mkbase(history, task, attachments)
     lname = lang_label(lang)
     sys1 = f"Ты участник совета ИИ. Дай сильный, точный ответ на {lname} языке. Кратко и по делу."
     answers = {}
@@ -394,7 +411,8 @@ class H(BaseHTTPRequestHandler):
             JOBS[jid] = job = {"events": [], "done": False, "stop": False}
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
                                                d.get("editor"), int(d.get("rounds") or os.environ.get("ROUNDS", "1")),
-                                               d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru")), daemon=True).start()
+                                               d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru"),
+                                               d.get("attachments", [])), daemon=True).start()
             return self.send({"id": jid})
         if self.path == "/api/stop":
             jid = d.get("id")
@@ -434,7 +452,7 @@ def icon_png(n):
     return _PNG[n]
 
 
-SW = r"""const C='syntrating-v3';
+SW = r"""const C='syntrating-v4';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/','/icon.svg','/manifest.json'])));self.skipWaiting()});
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.pathname.startsWith('/api/'))return;
@@ -456,27 +474,21 @@ html,body{height:100%;margin:0}
 body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:15.5px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
 button,select{font:inherit;color:inherit}
 button{cursor:pointer}
-.drawer{width:310px;flex-shrink:0;background:var(--pn);border-right:1px solid var(--ln);display:flex;flex-direction:column;padding:16px;gap:14px;overflow-y:auto;padding-top:max(16px,env(safe-area-inset-top))}
+.drawer{width:300px;flex-shrink:0;background:var(--pn);border-right:1px solid var(--ln);display:flex;flex-direction:column;padding:16px;gap:14px;overflow-y:auto;padding-top:max(16px,env(safe-area-inset-top))}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:-.01em}
 .brand i{width:28px;height:28px;border-radius:9px;background:conic-gradient(from 200deg,#3b4cca,#18a0a0,#c14fd0,#3b4cca)}
 .sec{font-size:12.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--mu);display:flex;justify-content:space-between;align-items:center}
 .sec button{background:none;border:0;color:var(--ac);font-size:12.5px;text-transform:none;letter-spacing:0;padding:2px 4px}
-.chat-list{display:flex;flex-direction:column;gap:5px;max-height:210px;overflow-y:auto}
+.chat-list{display:flex;flex-direction:column;gap:5px;flex:1;min-height:120px;max-height:55vh;overflow-y:auto}
 .citem{display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--ln);border-radius:11px;background:var(--pn2);font-size:13.5px}
 .citem.on{border-color:var(--ac);background:var(--as);font-weight:600}
 .citem .ctitle{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .citem .cdel{background:none;border:0;color:var(--mu);padding:2px 5px;border-radius:6px;font-size:14px}
 .citem .cdel:hover{color:var(--er);background:#d1394a18}
-.panel{border:1px solid var(--ln);background:var(--pn2);border-radius:13px;padding:11px;display:flex;flex-direction:column;gap:10px}
-.field{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--mu)}
-select{width:100%;padding:9px 10px;border:1px solid var(--ln);border-radius:10px;background:var(--pn);color:var(--tx);font-size:14px;outline:none}
-select:focus{border-color:var(--ac)}
-.mrow{display:flex;align-items:center;gap:9px;padding:8px 10px;border:1px solid var(--ln);border-radius:11px;margin-bottom:6px;background:var(--pn2);font-size:14px}
-.mrow.off{opacity:.52}.mrow .nm{flex:1;line-height:1.3}.mrow small{color:var(--mu);font-size:12px}
-.dot{width:9px;height:9px;border-radius:50%;flex-shrink:0}
-.btn{padding:10px 12px;border:1px solid var(--ln);border-radius:11px;background:var(--pn2);font-weight:500;transition:.15s}
+.btn{padding:10px 12px;border:1px solid var(--ln);border-radius:11px;background:var(--pn2);font-weight:500;transition:.15s;display:inline-flex;align-items:center;justify-content:center;gap:8px}
 .btn:hover{border-color:var(--ac)}
 .btn.pri{background:var(--ac);border-color:var(--ac);color:#fff}
+.drawer-foot{margin-top:auto;padding-top:8px;border-top:1px solid var(--ln);display:flex;flex-direction:column;gap:8px}
 main{flex:1;display:flex;flex-direction:column;min-width:0}
 header{display:none;align-items:center;gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--pn);border-bottom:1px solid var(--ln)}
 header b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px}
@@ -484,6 +496,11 @@ header button{background:none;border:0;font-size:21px;padding:4px 9px;border-rad
 #log{flex:1;overflow-y:auto;padding:22px 14px;-webkit-overflow-scrolling:touch}
 .col{max-width:780px;margin:0 auto}
 .u{background:var(--ac);color:#fff;padding:11px 15px;border-radius:18px 18px 5px 18px;margin:18px 0 12px auto;width:fit-content;max-width:86%;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:var(--sh)}
+.att-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.att-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border-radius:10px;background:var(--pn);border:1px solid var(--ln);font-size:12.5px;color:var(--tx)}
+.u .att-chip{background:#ffffff24;border-color:#ffffff40;color:#fff}
+.att-chip button{background:none;border:0;color:var(--mu);padding:0 2px;font-size:14px;line-height:1}
+.att-chip button:hover{color:var(--er)}
 .a{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 6px;background:var(--pn);border:1px solid var(--ln);border-radius:16px;padding:14px 16px;box-shadow:var(--sh)}
 .a pre{white-space:pre;overflow-x:auto;background:var(--pn2);border:1px solid var(--ln);border-radius:10px;padding:10px;font-size:13.5px}
 .a code{background:var(--as);padding:1px 5px;border-radius:5px;font-size:.9em}.a pre code{background:none;padding:0}
@@ -492,30 +509,38 @@ header button{background:none;border:0;font-size:21px;padding:4px 9px;border-rad
 .tools button:hover{color:var(--ac)}
 .room{border:1px solid var(--ln);background:var(--pn);border-radius:14px;overflow:hidden;margin-bottom:8px;box-shadow:var(--sh)}
 .rh{display:flex;align-items:center;gap:10px;width:100%;padding:11px 13px;background:none;border:0;text-align:left}
-.rh .t{flex:1;font-size:14px}.rh .t small{display:block;color:var(--mu);font-size:12px;margin-top:1px}
-.chips{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}.chips span{width:11px;height:11px;border-radius:50%;opacity:.28;transition:.2s}
-.chips span.y{opacity:1}.chips span.x{opacity:1;outline:2px solid var(--er);outline-offset:1px}
+.rh .t{flex:1;font-size:14px;color:var(--mu)}
 .spin{width:16px;height:16px;border:2px solid var(--ln);border-top-color:var(--ac);border-radius:50%;animation:s 1s linear infinite;flex-shrink:0}
 @keyframes s{to{transform:rotate(360deg)}}
-.ev{border-top:1px solid var(--ln);padding:10px 13px;font-size:13.5px}
-.ev .w{display:flex;align-items:center;gap:8px;font-weight:600;margin-bottom:3px}
-.ev .b{white-space:pre-wrap;overflow-wrap:anywhere;max-height:5.2em;overflow:hidden;color:var(--mu);cursor:pointer}
-.ev.x .b{max-height:none;color:var(--tx)}
-.ev.st{color:var(--mu);font-style:italic;background:var(--pn2)}
 .empty{text-align:center;margin-top:10vh}.empty h2{margin:0 0 6px;font-size:22px}.empty p{color:var(--mu);margin:0 0 20px}
 .ex{display:block;width:100%;max-width:440px;margin:8px auto;padding:12px 14px;border:1px solid var(--ln);background:var(--pn);border-radius:13px;text-align:left;box-shadow:var(--sh);transition:.15s}
 .ex:hover{border-color:var(--ac)}
-form{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--ln)}
-.cw{max-width:780px;width:100%;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
-textarea{flex:1;resize:none;max-height:40vh;padding:12px 15px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none;box-shadow:var(--sh)}
+.composer{padding:10px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--ln)}
+.cw{max-width:780px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:8px}
+.bar{display:flex;gap:7px;align-items:flex-end}
+.ibtn{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:var(--pn);color:var(--tx);font-size:17px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
+.ibtn:hover{border-color:var(--ac)}
+.ibtn.on{background:var(--ok);border-color:var(--ok);color:#fff}
+.ibtn.rec{background:var(--er);border-color:var(--er);color:#fff}
+textarea{flex:1;resize:none;max-height:40vh;padding:11px 15px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none;box-shadow:var(--sh)}
 textarea:focus{border-color:var(--ac)}
 #b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:19px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
 #b.stop{background:var(--er);font-size:15px}
 #b:disabled{opacity:.45}
+.live-strip{display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;border-radius:12px;background:var(--as);border:1px solid var(--ac);font-size:13px}
+.live-strip.on{display:flex}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px;margin:10px 0}.grid figure{margin:0;background:var(--pn);border:1px solid var(--ln);border-radius:12px;padding:6px}.grid img{width:100%;border-radius:8px;display:block;background:var(--pn2);min-height:90px}.grid figcaption{font-size:12px;color:var(--mu);margin-top:4px}.scrim{display:none}
+.modal{display:none;position:fixed;inset:0;background:#0008;z-index:50;align-items:center;justify-content:center;padding:16px}
+.modal.open{display:flex}
+.modal-card{width:min(440px,100%);background:var(--pn);border:1px solid var(--ln);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:14px;box-shadow:var(--sh)}
+.modal-head{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:17px}
+.modal-head button{background:none;border:0;font-size:20px;color:var(--mu);padding:2px 6px}
+.field{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--mu)}
+select{width:100%;padding:9px 10px;border:1px solid var(--ln);border-radius:10px;background:var(--pn2);color:var(--tx);font-size:14px;outline:none}
+select:focus{border-color:var(--ac)}
 @media(max-width:820px){
  header{display:flex}
- .drawer{position:fixed;inset:0 auto 0 0;width:min(88vw,330px);transform:translateX(-102%);transition:transform .22s;z-index:30}
+ .drawer{position:fixed;inset:0 auto 0 0;width:min(88vw,320px);transform:translateX(-102%);transition:transform .22s;z-index:30}
  body.open .drawer{transform:none}
  body.open .scrim{display:block;position:fixed;inset:0;background:#0007;z-index:20}
 }
@@ -525,12 +550,39 @@ textarea:focus{border-color:var(--ac)}
 <aside class="drawer">
  <div class="brand"><i></i>Syntrating</div>
  <button class="btn pri" type="button" onclick="newChat()">+ <span data-i18n="newChat">Новый чат</span></button>
- <div>
+ <div style="display:flex;flex-direction:column;flex:1">
   <div class="sec"><span data-i18n="savedChats">Сохранённые чаты</span><button type="button" onclick="clearChats()" data-i18n="clearAll">Очистить</button></div>
   <div id="cl" class="chat-list" style="margin-top:8px"></div>
  </div>
- <div class="panel">
-  <div class="sec"><span data-i18n="settings">Настройки</span></div>
+ <div class="drawer-foot">
+  <button class="btn" type="button" onclick="openSettings()">⚙ <span data-i18n="settings">Настройки</span></button>
+ </div>
+</aside>
+<main>
+ <header><button type="button" onclick="document.body.classList.add('open')" aria-label="Меню">☰</button><b id="hdrTitle">Syntrating</b><button type="button" onclick="newChat()" aria-label="Новый чат">＋</button></header>
+ <div id="log"><div class="col" id="col"></div></div>
+ <form id="f" class="composer"><div class="cw">
+  <div id="liveStrip" class="live-strip">
+   <span id="liveStatus">Live чат активен</span>
+   <button class="btn" type="button" style="padding:4px 10px;font-size:12.5px" onclick="toggleLive()" data-i18n="liveStop">Выйти</button>
+  </div>
+  <div id="attDraft" class="att-list" style="margin-top:0"></div>
+  <input id="fileInp" type="file" multiple accept="image/*,video/*,audio/*,.txt,.md,.py,.js,.html,.css,.json,.csv,.xml,.yaml,.yml,.log,.ts,.tsx,.jsx,.c,.cpp,.h,.java,.go,.rs,.sh" style="display:none">
+  <div class="bar">
+   <button id="attBtn" class="ibtn" type="button" title="Прикрепить файл, фото или видео" aria-label="Прикрепить">📎</button>
+   <button id="micBtn" class="ibtn" type="button" title="Голосовой ввод" aria-label="Голосовой ввод">🎤</button>
+   <button id="liveBtn" class="ibtn" type="button" title="Live чат" aria-label="Live чат">🎙️</button>
+   <textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>
+   <button id="b" type="submit" aria-label="Отправить">↑</button>
+  </div>
+ </div></form>
+</main>
+<div id="settingsModal" class="modal" onclick="if(event.target===this)closeSettings()">
+ <div class="modal-card">
+  <div class="modal-head">
+   <span data-i18n="settings">Настройки</span>
+   <button type="button" onclick="closeSettings()" aria-label="Закрыть">×</button>
+  </div>
   <label class="field"><span data-i18n="lang">Язык ответа и интерфейса</span>
    <select id="langSel">
     <option value="ru">Русский</option>
@@ -554,24 +606,20 @@ textarea:focus{border-color:var(--ac)}
     <option value="3">3</option>
    </select>
   </label>
+  <button class="btn pri" type="button" onclick="closeSettings()" data-i18n="done">Готово</button>
  </div>
- <div><div class="sec"><span data-i18n="models">Подключённые модели</span></div><div id="ml" style="margin-top:8px"></div></div>
-</aside>
-<main>
- <header><button type="button" onclick="document.body.classList.add('open')" aria-label="Меню">☰</button><b id="hdrTitle">Syntrating</b><button type="button" onclick="newChat()" aria-label="Новый чат">＋</button></header>
- <div id="log"><div class="col" id="col"></div></div>
- <form id="f"><div class="cw"><textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea><button id="b" type="submit" aria-label="Отправить">↑</button></div></form>
-</main>
+</div>
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const I18N={
- ru:{newChat:'Новый чат',savedChats:'Сохранённые чаты',clearAll:'Очистить',settings:'Настройки',lang:'Язык ответа и интерфейса',mode:'Режим работы',mAuto:'Авто (быстро / совет / арт)',mCouncil:'Всегда совет ИИ',mFast:'Только быстрый ответ',rounds:'Раундов обсуждения',models:'Подключённые модели',ph:'Опишите задачу…',emptyH:'Задайте задачу',emptyP:'Модели обсудят её между собой, вы получите итог.',copy:'Копировать',copied:'Скопировано',stopped:'Генерация остановлена.'},
- en:{newChat:'New chat',savedChats:'Saved chats',clearAll:'Clear',settings:'Settings',lang:'Language',mode:'Mode',mAuto:'Auto (fast / council / art)',mCouncil:'Always AI council',mFast:'Fast reply only',rounds:'Discussion rounds',models:'Connected models',ph:'Describe your task…',emptyH:'Start a task',emptyP:'Models discuss it in a private room and give you the best result.',copy:'Copy',copied:'Copied',stopped:'Generation stopped.'},
- hy:{newChat:'Նոր զրույց',savedChats:'Պահպանված զրույցներ',clearAll:'Մաքրել',settings:'Կարգավորումներ',lang:'Լեզու',mode:'Աշխատանքի ռեժիմ',mAuto:'Ավտո (արագ / խորհուրդ / նկար)',mCouncil:'Միշտ AI խորհուրդ',mFast:'Միայն արագ պատասխան',rounds:'Քննարկման փուլեր',models:'Միացված մոդելներ',ph:'Նկարագրեք առաջադրանքը…',emptyH:'Տվեք առաջադրանք',emptyP:'Մոդելները կքննարկեն և կտան պատրաստի արդյունքը։',copy:'Պատճենել',copied:'Պատճենվեց',stopped:'Գեներացումը կանգնեցվեց։'},
- de:{newChat:'Neuer Chat',savedChats:'Gespeicherte Chats',clearAll:'Leeren',settings:'Einstellungen',lang:'Sprache',mode:'Modus',mAuto:'Auto (schnell / Rat / Bild)',mCouncil:'Immer KI-Rat',mFast:'Nur schnelle Antwort',rounds:'Diskussionsrunden',models:'Verbundene Modelle',ph:'Aufgabe beschreiben…',emptyH:'Aufgabe stellen',emptyP:'Modelle beraten sich und liefern das beste Ergebnis.',copy:'Kopieren',copied:'Kopiert',stopped:'Generierung gestoppt.'},
- es:{newChat:'Nuevo chat',savedChats:'Chats guardados',clearAll:'Borrar',settings:'Ajustes',lang:'Idioma',mode:'Modo',mAuto:'Auto (rápido / consejo / arte)',mCouncil:'Siempre consejo IA',mFast:'Solo respuesta rápida',rounds:'Rondas de debate',models:'Modelos conectados',ph:'Describe la tarea…',emptyH:'Haz una pregunta',emptyP:'Los modelos debaten y te entregan la mejor respuesta.',copy:'Copiar',copied:'Copiado',stopped:'Generación detenida.'}
+ ru:{newChat:'Новый чат',savedChats:'Сохранённые чаты',clearAll:'Очистить',settings:'Настройки',lang:'Язык ответа и интерфейса',mode:'Режим работы',mAuto:'Авто (быстро / совет / арт)',mCouncil:'Всегда совет ИИ',mFast:'Только быстрый ответ',rounds:'Раундов обсуждения',done:'Готово',ph:'Опишите задачу…',emptyH:'Задайте задачу',emptyP:'Получите готовый ответ на вашу задачу.',copy:'Копировать',copied:'Скопировано',stopped:'Генерация остановлена.',thinking:'Думаю…',drawing:'Рисую…',liveOn:'Live чат: говорите, ответ озвучится',liveStop:'Выйти',voiceErr:'Голосовой ввод не поддерживается в этом браузере.'},
+ en:{newChat:'New chat',savedChats:'Saved chats',clearAll:'Clear',settings:'Settings',lang:'Language',mode:'Mode',mAuto:'Auto (fast / council / art)',mCouncil:'Always AI council',mFast:'Fast reply only',rounds:'Discussion rounds',done:'Done',ph:'Describe your task…',emptyH:'Start a task',emptyP:'Get a clear final answer for your task.',copy:'Copy',copied:'Copied',stopped:'Generation stopped.',thinking:'Thinking…',drawing:'Drawing…',liveOn:'Live chat: speak, replies are spoken aloud',liveStop:'Exit',voiceErr:'Voice input is not supported in this browser.'},
+ hy:{newChat:'Նոր զրույց',savedChats:'Պահպանված զրույցներ',clearAll:'Մաքրել',settings:'Կարգավորումներ',lang:'Լեզու',mode:'Աշխատանքի ռեժիմ',mAuto:'Ավտո (արագ / խորհուրդ / նկար)',mCouncil:'Միշտ AI խորհուրդ',mFast:'Միայն արագ պատասխան',rounds:'Քննարկման փուլեր',done:'Պատրաստ է',ph:'Նկարագրեք առաջադրանքը…',emptyH:'Տվեք առաջադրանք',emptyP:'Ստացեք պատրաստի պատասխան ձեր առաջադրանքին։',copy:'Պատճենել',copied:'Պատճենվեց',stopped:'Գեներացումը կանգնեցվեց։',thinking:'Մտածում եմ…',drawing:'Նկարում եմ…',liveOn:'Live զրույց. խոսեք, պատասխանը կհնչեցվի',liveStop:'Դուրս գալ',voiceErr:'Ձայնային մուտքը չի աջակցվում այս բրաուզերում։'},
+ de:{newChat:'Neuer Chat',savedChats:'Gespeicherte Chats',clearAll:'Leeren',settings:'Einstellungen',lang:'Sprache',mode:'Modus',mAuto:'Auto (schnell / Rat / Bild)',mCouncil:'Immer KI-Rat',mFast:'Nur schnelle Antwort',rounds:'Diskussionsrunden',done:'Fertig',ph:'Aufgabe beschreiben…',emptyH:'Aufgabe stellen',emptyP:'Erhalte direkt eine fundierte Antwort.',copy:'Kopieren',copied:'Kopiert',stopped:'Generierung gestoppt.',thinking:'Denke nach…',drawing:'Zeichne…',liveOn:'Live-Chat: sprich, Antworten werden vorgelesen',liveStop:'Beenden',voiceErr:'Spracheingabe wird in diesem Browser nicht unterstützt.'},
+ es:{newChat:'Nuevo chat',savedChats:'Chats guardados',clearAll:'Borrar',settings:'Ajustes',lang:'Idioma',mode:'Modo',mAuto:'Auto (rápido / consejo / arte)',mCouncil:'Siempre consejo IA',mFast:'Solo respuesta rápida',rounds:'Rondas de debate',done:'Listo',ph:'Describe la tarea…',emptyH:'Haz una pregunta',emptyP:'Obtén una respuesta clara para tu tarea.',copy:'Copiar',copied:'Copiado',stopped:'Generación detenida.',thinking:'Pensando…',drawing:'Dibujando…',liveOn:'Chat en vivo: habla, se leerán las respuestas',liveStop:'Salir',voiceErr:'La entrada por voz no es compatible con este navegador.'}
 };
+const LANG_LOCALE={ru:'ru-RU',en:'en-US',hy:'hy-AM',de:'de-DE',es:'es-ES'};
 function md(s){s=esc(s);const k=[];
  s=s.replace(/```[\w-]*\n?([\s\S]*?)```/g,(_,c)=>{k.push(c);return "\u0000"+(k.length-1)+"\u0000"});
  s=s.replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
@@ -579,7 +627,7 @@ function md(s){s=esc(s);const k=[];
  s=s.replace(/(<li>[^\n]*?<\/li>)+/g,m=>'<ul>'+m+'</ul>');
  return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>'<pre><code>'+k[i]+'</code></pre>')}
 
-let models=[],busy=false,activeJob=null,pass=localStorage.pass||'';
+let busy=false,activeJob=null,pass=localStorage.pass||'',draftAtts=[];
 let cfg=Object.assign({lang:'ru',mode:'auto',rd:1},JSON.parse(localStorage.cfg||'{}'));
 function makeSession(title){return {id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),title:title||'Новый чат',messages:[]}}
 let sessions=JSON.parse(localStorage.sessions||'null');
@@ -606,6 +654,7 @@ function applyLang(){
  document.documentElement.lang=cfg.lang||'ru';
  document.querySelectorAll('[data-i18n]').forEach(el=>{el.textContent=tStr(el.dataset.i18n)});
  $('#t').placeholder=tStr('ph');
+ if(liveMode)$('#liveStatus').textContent=tStr('liveOn');
  syncSendBtn();
  renderChats();
  render();
@@ -615,15 +664,12 @@ function syncSendBtn(){
  if(busy){b.classList.add('stop');b.innerHTML='■';b.setAttribute('aria-label','Остановить');b.disabled=false}
  else{b.classList.remove('stop');b.innerHTML='↑';b.setAttribute('aria-label','Отправить');b.disabled=false}
 }
-const col=n=>'hsl('+((Math.max(0,models.findIndex(m=>m.name==n))*47)%360)+',62%,52%)';
+function openSettings(){document.body.classList.remove('open');$('#settingsModal').classList.add('open')}
+function closeSettings(){$('#settingsModal').classList.remove('open')}
 async function api(p,body,retry=1){
  const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Pass':pass},body:body?JSON.stringify(body):undefined});
  if(r.status===401&&retry){const x=prompt('Пароль доступа (он напечатан в консоли сервера)');if(x===null)throw 0;pass=x;localStorage.pass=x;return api(p,body,0)}
  return r.json()}
-function drawer(){
- const ok=models.filter(m=>m.key);
- $('#ml').innerHTML=(ok.length?'':'<p style="color:var(--er);font-size:13.5px;margin:0 0 8px">Нет подключённых моделей. Добавьте API-ключи в Render → Environment.</p>')
- +models.map(m=>`<div class="mrow ${m.key?'on':'off'}"><span class="dot" style="background:${col(m.name)}"></span><span class="nm">${esc(m.name)}${m.key?'':'<br><small>нет API-ключа</small>'}</span></div>`).join('')}
 function renderChats(){
  $('#cl').innerHTML=sessions.map(s=>`<div class="citem ${s.id===curId?'on':''}" data-sid="${s.id}"><span class="ctitle">${esc(s.title)}</span><button type="button" class="cdel" data-del="${s.id}" title="Удалить">×</button></div>`).join('');
  const active=curSession();
@@ -655,28 +701,93 @@ function clearChats(){
 }
 async function stopGen(){
  const jid=activeJob;activeJob=null;busy=false;syncSendBtn();
+ if(window.speechSynthesis)window.speechSynthesis.cancel();
  if(jid){try{await api('/api/stop',{id:jid})}catch(e){}}
  const last=chat[chat.length-1];
  if(last&&last.role==='assistant'&&!last.done){last.done=true;last.open=false;if(!last.text)last.text=tStr('stopped');save();render()}
 }
+function renderAttDraft(){
+ $('#attDraft').innerHTML=draftAtts.map((a,idx)=>`<span class="att-chip">${a.kind==='image'?'🖼':a.kind==='video'?'🎬':a.kind==='audio'?'🎵':'📄'} ${esc(a.name)}<button type="button" data-rmatt="${idx}" aria-label="Удалить">×</button></span>`).join('');
+}
+$('#attDraft').onclick=e=>{const b=e.target.closest('[data-rmatt]');if(!b)return;draftAtts.splice(Number(b.dataset.rmatt),1);renderAttDraft()};
+$('#attBtn').onclick=()=>$('#fileInp').click();
+$('#fileInp').onchange=async e=>{
+ const files=[...(e.target.files||[])];
+ for(const f of files){
+  const mime=f.type||'';
+  const kind=mime.startsWith('image/')?'image':mime.startsWith('video/')?'video':mime.startsWith('audio/')?'audio':'file';
+  let text='';
+  const isTextLike=kind==='file'||/\.(txt|md|py|js|html|css|json|csv|xml|yaml|yml|log|ts|tsx|jsx|c|cpp|h|java|go|rs|sh)$/i.test(f.name);
+  if(isTextLike&&f.size<=300000){
+   try{text=await f.text()}catch(err){}
+  }
+  draftAtts.push({name:f.name,kind,size:f.size,text});
+ }
+ e.target.value='';
+ renderAttDraft();
+};
+
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let rec=null,listening=false,liveMode=false;
+function speakReply(txt){
+ if(!window.speechSynthesis||!txt)return;
+ window.speechSynthesis.cancel();
+ const clean=txt.replace(/```[\s\S]*?```/g,' ').replace(/[#*`]/g,' ').slice(0,900);
+ const u=new SpeechSynthesisUtterance(clean);
+ u.lang=LANG_LOCALE[cfg.lang||'ru']||'ru-RU';
+ u.onend=()=>{if(liveMode&&!busy)startRec(true)};
+ window.speechSynthesis.speak(u);
+}
+function startRec(autoSubmit){
+ if(!SR){alert(tStr('voiceErr'));return}
+ if(listening){try{rec.stop()}catch(e){}return}
+ if(window.speechSynthesis)window.speechSynthesis.cancel();
+ rec=new SR();
+ rec.lang=LANG_LOCALE[cfg.lang||'ru']||'ru-RU';
+ rec.interimResults=true;
+ rec.onstart=()=>{listening=true;$('#micBtn').classList.add('rec')};
+ rec.onresult=ev=>{
+  let finalText='',interim='';
+  for(let i=ev.resultIndex;i<ev.results.length;i++){
+   const tr=ev.results[i][0].transcript;
+   if(ev.results[i].isFinal)finalText+=tr;else interim+=tr;
+  }
+  const combined=(finalText||interim).trim();
+  if(combined){$('#t').value=combined;$('#t').oninput()}
+  if(finalText.trim()&&(autoSubmit||liveMode)){
+   try{rec.stop()}catch(e){}
+   setTimeout(()=>$('#f').requestSubmit(),80);
+  }
+ };
+ rec.onerror=()=>{listening=false;$('#micBtn').classList.remove('rec')};
+ rec.onend=()=>{listening=false;$('#micBtn').classList.remove('rec')};
+ rec.start();
+}
+$('#micBtn').onclick=()=>startRec(false);
+function toggleLive(){
+ liveMode=!liveMode;
+ $('#liveBtn').classList.toggle('on',liveMode);
+ $('#liveStrip').classList.toggle('on',liveMode);
+ $('#liveStatus').textContent=tStr('liveOn');
+ if(liveMode)startRec(true);
+ else{if(rec){try{rec.stop()}catch(e){}}if(window.speechSynthesis)window.speechSynthesis.cancel()}
+}
+$('#liveBtn').onclick=toggleLive;
+
 function render(keep){
  const L=$('#log'),near=L.scrollHeight-L.scrollTop-L.clientHeight<140;
  let h='';
  if(!chat.length)h=`<div class="empty"><h2>${esc(tStr('emptyH'))}</h2><p>${esc(tStr('emptyP'))}</p>
  ${['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле акварели'].map(x=>`<button type="button" class="ex" data-ex="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
  chat.forEach((m,i)=>{
-  if(m.role=='user'){h+=`<div class="u">${esc(m.text)}</div>`;return}
-  const ev=m.room||[],who=[...new Set(ev.filter(e=>e.who!='Комната').map(e=>e.who))],names=m.names||[];
-  const bad=n=>ev.some(e=>e.who==n&&e.text.startsWith('[ошибка'));
-  const st=[...ev].reverse().find(e=>e.who=='Комната');
-  if(ev.length){
-  h+=`<div class="room"><button class="rh" type="button" data-r="${i}">${m.done?'<span style="font-size:18px">💬</span>':'<span class="spin"></span>'}
-  <span class="t">${m.done?'Обсуждение':'Модели обсуждают…'}<small>${st?esc(st.text):'запуск'} · сообщений: ${ev.filter(e=>e.who!='Комната').length}</small>
-  <div class="chips">${names.map(n=>`<span class="${bad(n)?'x':who.includes(n)?'y':''}" title="${esc(n)}" style="background:${col(n)}"></span>`).join('')}</div></span><span>${m.open?'▴':'▾'}</span></button>`;
-  if(m.open)h+=ev.map((e,j)=>e.who=='Комната'?`<div class="ev st">${esc(e.text)}</div>`:
-   `<div class="ev ${m.exp&&m.exp[j]?'x':''}" data-e="${i}:${j}"><div class="w"><span class="dot" style="background:${col(e.who)}"></span>${esc(e.who)}</div><div class="b">${esc(e.text)}</div></div>`).join('');
-  h+='</div>'}
-  else if(!m.done)h+=`<div class="room"><div class="rh"><span class="spin"></span><span class="t">${m.mode=='image'?'Рисую…':'Думаю…'}</span></div></div>`;
+  if(m.role=='user'){
+   const atts=(m.attachments||[]).map(a=>`<span class="att-chip">${a.kind==='image'?'🖼':a.kind==='video'?'🎬':a.kind==='audio'?'🎵':'📄'} ${esc(a.name)}</span>`).join('');
+   h+=`<div class="u">${esc(m.text)}${atts?`<div class="att-list">${atts}</div>`:''}</div>`;
+   return;
+  }
+  if(!m.done){
+   h+=`<div class="room"><div class="rh"><span class="spin"></span><span class="t">${esc(m.mode=='image'?tStr('drawing'):tStr('thinking'))}</span></div></div>`;
+  }
   if(m.images&&m.images.length)h+=`<div class="grid">${m.images.map(x=>x.url?`<figure><a href="${x.url.replace(/"/g,'%22')}" target="_blank"><img src="${x.url.replace(/"/g,'%22')}" loading="lazy"></a><figcaption>${esc(x.who)}</figcaption></figure>`:`<figure><figcaption>${esc(x.who)}: не получилось</figcaption></figure>`).join('')}</div>`;
   if(m.done&&m.text)h+=`<div class="a">${md(m.text)}</div><div class="tools"><button type="button" data-c="${i}">${esc(tStr('copy'))}</button></div>`;
  });
@@ -687,8 +798,6 @@ $('#cl').onclick=e=>{
 };
 $('#col').onclick=e=>{const t=e.target;let b;
  if(b=t.closest('[data-ex]')){$('#t').value=b.dataset.ex;$('#t').focus();return}
- if(b=t.closest('[data-r]')){const m=chat[b.dataset.r];m.open=!m.open;render();return}
- if(b=t.closest('[data-e]')){const[i,j]=b.dataset.e.split(':');const m=chat[i];m.exp=m.exp||{};m.exp[j]=!m.exp[j];render();return}
  if(b=t.closest('[data-c]')){navigator.clipboard&&navigator.clipboard.writeText(chat[b.dataset.c].text);b.textContent=tStr('copied');setTimeout(()=>b.textContent=tStr('copy'),1500)}};
 const T=$('#t');T.oninput=()=>{T.style.height='auto';T.style.height=Math.min(T.scrollHeight,window.innerHeight*.4)+'px'};
 T.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&matchMedia('(min-width:821px)').matches){e.preventDefault();$('#f').requestSubmit()}};
@@ -704,25 +813,26 @@ const nk=q=>q.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const memo=()=>{try{return JSON.parse(localStorage.memo||'{}')}catch(x){return{}}};
 function remember(q,a){const m=memo();m[nk(q)]=a;const k=Object.keys(m);if(k.length>60)delete m[k[0]];try{localStorage.memo=JSON.stringify(m)}catch(x){}}
 const NOTE='\n\n(ответ из памяти, без интернета)';
-function offline(task){T.value='';T.style.height='auto';const a=memo()[nk(task)];
- chat.push({role:'user',text:task},{role:'assistant',room:[],names:[],done:true,text:a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.'});save();renderChats();render(1)}
-$('#f').onsubmit=async e=>{e.preventDefault();if(busy)return;const task=T.value.trim();if(!task)return;
- if(!navigator.onLine){offline(task);return}
+function offline(task,atts){T.value='';T.style.height='auto';const a=memo()[nk(task)];
+ chat.push({role:'user',text:task,attachments:atts},{role:'assistant',room:[],names:[],done:true,text:a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.'});save();renderChats();render(1)}
+$('#f').onsubmit=async e=>{e.preventDefault();if(busy)return;const task=T.value.trim();if(!task&&!draftAtts.length)return;
+ const finalTask=task||(draftAtts.length?'Разбери прикреплённые материалы: '+draftAtts.map(a=>a.name).join(', '):'');
+ const atts=[...draftAtts];draftAtts=[];renderAttDraft();
+ if(!navigator.onLine){offline(finalTask,atts);return}
  busy=true;syncSendBtn();T.value='';T.style.height='auto';
  const hist=chat.filter(m=>m.role=='user'||m.done).map(m=>({role:m.role,text:m.text||''})).filter(m=>m.text);
- chat.push({role:'user',text:task});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',mode:cfg.mode||'auto'};chat.push(m);renderChats();render(1);
- try{const {id}=await api('/api/ask',{task,history:hist,mode:cfg.mode||'auto',rounds:cfg.rd||1,lang:cfg.lang||'ru'});
+ chat.push({role:'user',text:finalTask,attachments:atts});const m={role:'assistant',room:[],names:[],open:false,done:false,text:'',mode:cfg.mode||'auto'};chat.push(m);renderChats();render(1);
+ try{const {id}=await api('/api/ask',{task:finalTask,history:hist,mode:cfg.mode||'auto',rounds:cfg.rd||1,lang:cfg.lang||'ru',attachments:atts});
   activeJob=id;let n=0;
   while(busy&&activeJob===id){await new Promise(r=>setTimeout(r,1500));if(!busy||activeJob!==id)break;
    const d=await api('/api/job?id='+id+'&since='+n);
    if(!busy||activeJob!==id)break;
    m.room.push(...d.events);n+=d.events.length;if(d.names&&d.names.length)m.names=d.names;
-   if(d.done){m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;if(m.text&&!/^(Ошибка|Не подключено|\[ошибка)/.test(m.text))remember(task,m.text);activeJob=null;busy=false;syncSendBtn()}
+   if(d.done){m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;if(m.text&&!/^(Ошибка|Не подключено|\[ошибка)/.test(m.text))remember(finalTask,m.text);activeJob=null;busy=false;syncSendBtn();if(liveMode&&m.text)speakReply(m.text)}
    render();if(d.done)break}
- }catch(x){if(busy){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true;activeJob=null;busy=false;syncSendBtn()}}
+ }catch(x){if(busy){const a=memo()[nk(finalTask)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true;activeJob=null;busy=false;syncSendBtn()}}
  save();renderChats();render(1)};
-api('/api/models').then(ms=>{models=ms;
- chat.forEach(m=>{if(m.role=='assistant'&&!m.done){m.done=true;m.text=m.text||'(прервано)'}});drawer();renderChats();render(1)}).catch(()=>{renderChats();render(1)});
+chat.forEach(m=>{if(m.role=='assistant'&&!m.done){m.done=true;m.text=m.text||'(прервано)'}});
 applyLang();
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
