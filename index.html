@@ -3,282 +3,481 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OmeniAi</title>
+  <title>Syntrating</title>
   <style>
     * { box-sizing: border-box; font-family: Arial, sans-serif; }
-    body { margin: 0; background: #0f172a; color: #f8fafc; min-height: 100vh; }
+    body {
+      margin: 0;
+      background: #f8fafc;
+      color: #0f172a;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
     .hidden { display: none !important; }
 
-    .app { display: flex; min-height: 100vh; }
-    .sidebar {
-      width: 240px;
-      background: #111827;
-      border-right: 1px solid #334155;
-      padding: 16px 12px;
+    /* Верхняя панель как на скриншоте */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      height: 56px;
+      background: #ffffff;
+      border-bottom: 1px solid #e2e8f0;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .icon-btn {
+      width: 38px;
+      height: 38px;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      color: #0f172a;
+      font-size: 22px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .icon-btn:hover { background: #f1f5f9; }
+    .brand-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+
+    /* Боковое меню по кнопке ≡ */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.35);
+      z-index: 30;
+    }
+    .drawer {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: 270px;
+      max-width: 82vw;
+      background: #ffffff;
+      border-right: 1px solid #e2e8f0;
+      padding: 16px 14px;
+      z-index: 40;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
       gap: 16px;
-      flex-shrink: 0;
     }
-    .menu-title { margin: 0 0 12px; font-size: 18px; font-weight: 700; }
-    .menu-list { display: flex; flex-direction: column; gap: 8px; }
-    .menu-btn {
+    .drawer-title {
+      margin: 0 0 12px;
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .drawer-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .drawer-btn {
       width: 100%;
       text-align: left;
       padding: 10px 12px;
       border: none;
       border-radius: 10px;
-      background: #334155;
-      color: #f8fafc;
+      background: transparent;
+      color: #0f172a;
       font-size: 14px;
       cursor: pointer;
     }
-    .menu-btn.active { background: #2563eb; font-weight: 600; }
-    .menu-btn.admin { background: #9a3412; }
-    .status {
+    .drawer-btn:hover { background: #f1f5f9; }
+    .drawer-btn.active {
+      background: #e0e7ff;
+      color: #1d4ed8;
+      font-weight: 600;
+    }
+    .drawer-btn.admin {
+      color: #b45309;
+      font-weight: 600;
+    }
+    .drawer-status {
       font-size: 12px;
-      color: #cbd5e1;
+      color: #475569;
+      border-top: 1px solid #e2e8f0;
+      padding-top: 12px;
       line-height: 1.45;
-      border-top: 1px solid #334155;
-      padding-top: 10px;
       word-break: break-word;
     }
 
-    .main { flex: 1; padding: 16px; min-width: 0; }
-    .card {
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 14px;
-      padding: 16px;
+    /* Лента чата */
+    .chat-main {
+      flex: 1;
+      width: 100%;
       max-width: 760px;
       margin: 0 auto;
+      padding: 18px 14px 100px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
     }
-    .btn {
-      padding: 9px 14px;
+    .msg-row-user {
+      display: flex;
+      justify-content: flex-end;
+    }
+    .bubble-user {
+      background: #2563eb;
+      color: #ffffff;
+      padding: 12px 16px;
+      border-radius: 18px;
+      max-width: 82%;
+      font-size: 15px;
+      line-height: 1.4;
+      white-space: pre-line;
+      word-break: break-word;
+    }
+    .msg-block-ai {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 6px;
+      max-width: 92%;
+    }
+    .bubble-ai {
+      color: #0f172a;
+      font-size: 15px;
+      line-height: 1.45;
+      white-space: pre-line;
+      word-break: break-word;
+    }
+    .bubble-ai.greeting {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      padding: 10px 14px;
+      font-weight: 600;
+    }
+    .copy-btn {
+      border: none;
+      background: transparent;
+      color: #64748b;
+      font-size: 13px;
+      padding: 2px 4px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: #0f172a; }
+
+    /* Нижнее поле ввода как на скриншоте */
+    .composer-wrap {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: #f8fafc;
+      padding: 10px 14px 14px;
+      border-top: 1px solid #e2e8f0;
+    }
+    .composer-inner {
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .task-input {
+      flex: 1;
+      height: 48px;
+      border-radius: 24px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: #0f172a;
+      padding: 0 18px;
+      font-size: 15px;
+      outline: none;
+    }
+    .task-input:focus { border-color: #2563eb; }
+    .send-circle {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      border: none;
+      background: #2563eb;
+      color: #ffffff;
+      font-size: 20px;
+      cursor: pointer;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .send-circle:hover { background: #1d4ed8; }
+
+    /* Карточки других разделов меню */
+    .page-card {
+      max-width: 680px;
+      width: 100%;
+      margin: 24px auto;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 20px;
+    }
+    .field {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 15px;
+      margin-top: 10px;
+    }
+    .btn-primary {
+      padding: 10px 16px;
       border: none;
       border-radius: 10px;
       background: #2563eb;
       color: #fff;
       font-size: 14px;
       cursor: pointer;
+      margin-top: 12px;
     }
-    .btn.sec { background: #334155; }
-    .input {
-      width: 100%;
-      padding: 9px 12px;
+    .btn-sec {
+      padding: 10px 16px;
+      border: 1px solid #cbd5e1;
       border-radius: 10px;
-      border: 1px solid #475569;
-      background: #0f172a;
-      color: #fff;
+      background: #ffffff;
+      color: #0f172a;
       font-size: 14px;
-      margin-top: 8px;
-    }
-    .chat-box {
-      min-height: 220px;
-      max-height: 50vh;
-      overflow-y: auto;
-      background: #0f172a;
-      border: 1px solid #334155;
-      border-radius: 10px;
-      padding: 12px;
-      margin-bottom: 10px;
-      white-space: pre-line;
-      font-size: 14px;
-      line-height: 1.4;
-    }
-    textarea.msg-area {
-      width: 100%;
-      height: 56px;
-      resize: none;
-      padding: 8px 10px;
-      border-radius: 10px;
-      border: 1px solid #475569;
-      background: #0f172a;
-      color: #fff;
-      font-size: 14px;
-      line-height: 1.35;
-    }
-    input.sys-line {
-      width: 100%;
-      height: 38px;
-      padding: 6px 10px;
-      border-radius: 10px;
-      border: 1px solid #a16207;
-      background: #1c1917;
-      color: #fde047;
-      font-size: 14px;
-      margin-top: 8px;
-    }
-    .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-
-    @media (max-width: 640px) {
-      .app { flex-direction: column; }
-      .sidebar {
-        width: 100%;
-        border-right: none;
-        border-bottom: 1px solid #334155;
-      }
+      cursor: pointer;
+      margin-top: 12px;
+      margin-left: 8px;
     }
   </style>
 </head>
 <body>
-  <div class="app">
-    <aside class="sidebar">
-      <div>
-        <h2 class="menu-title">Главное меню</h2>
-        <div class="menu-list">
-          <button class="menu-btn active" data-tab="home" onclick="openTab('home', this)">Главная</button>
-          <button class="menu-btn" data-tab="chat" onclick="openTab('chat', this)">Чат (2 строки + системная)</button>
-          <button class="menu-btn" data-tab="auth" onclick="openTab('auth', this)">Вход / Регистрация</button>
-          <button id="admBtn" class="menu-btn admin hidden" data-tab="admin" onclick="openTab('admin', this)">Админ-панель</button>
-        </div>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn" onclick="toggleDrawer(true)" aria-label="Меню">≡</button>
+      <span class="brand-title">Syntrating</span>
+    </div>
+    <button class="icon-btn" onclick="newChat()" aria-label="Новый чат">+</button>
+  </header>
+
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" onclick="toggleDrawer(false)"></div>
+  <aside id="drawer" class="drawer hidden">
+    <div>
+      <h3 class="drawer-title">Главное меню</h3>
+      <div class="drawer-list">
+        <button class="drawer-btn" data-view="home" onclick="openView('home')">Главная</button>
+        <button class="drawer-btn active" data-view="chat" onclick="openView('chat')">Чат</button>
+        <button class="drawer-btn" data-view="auth" onclick="openView('auth')">Вход / Регистрация</button>
+        <button id="adminMenuBtn" class="drawer-btn admin hidden" data-view="admin" onclick="openView('admin')">Админ-панель</button>
       </div>
-      <div id="statusBox" class="status">
-        Статус: не выполнен<br />
-        Роль: guest
-      </div>
-    </aside>
+    </div>
+    <div id="drawerStatus" class="drawer-status">
+      Статус: не выполнен<br />
+      Роль: guest
+    </div>
+  </aside>
 
-    <main class="main">
-      <section id="tab-home" class="card">
-        <h3 style="margin-top:0;">Главное меню</h3>
-        <p>Выбери раздел слева: войди через почту или Google, укажи имя и переходи в чат.</p>
-      </section>
+  <!-- Раздел: Чат -->
+  <main id="view-chat" class="chat-main"></main>
 
-      <section id="tab-auth" class="card hidden">
-        <h3 style="margin-top:0;">Вход / Регистрация</h3>
-        <input id="emailInput" class="input" type="email" placeholder="Почта" />
-        <input id="passInput" class="input" type="password" placeholder="Пароль" />
-        <div class="row">
-          <button class="btn" onclick="submitEmail()">Войти / Регистрация</button>
-          <button class="btn sec" onclick="goToAskName('google')">Google</button>
-        </div>
-      </section>
+  <!-- Раздел: Главная -->
+  <section id="view-home" class="page-card hidden">
+    <h3 style="margin-top:0;">Главное меню</h3>
+    <p style="color:#475569; margin-bottom:0;">
+      Открой меню слева (≡) для перехода в чат, авторизацию или админ-панель, либо нажми «+» для нового чата.
+    </p>
+  </section>
 
-      <section id="tab-name" class="card hidden">
-        <h3 style="margin-top:0;">Как вас зовут</h3>
-        <input id="nameInput" class="input" type="text" />
-        <div class="row">
-          <button class="btn" onclick="submitName()">Отправить</button>
-        </div>
-      </section>
+  <!-- Раздел: Вход / Регистрация -->
+  <section id="view-auth" class="page-card hidden">
+    <h3 style="margin-top:0;">Вход / Регистрация</h3>
+    <input id="emailInput" class="field" type="email" placeholder="Почта" />
+    <input id="passInput" class="field" type="password" placeholder="Пароль" />
+    <div>
+      <button class="btn-primary" onclick="loginWithEmail()">Войти / Регистрация</button>
+      <button class="btn-sec" onclick="loginWithGoogle()">Google</button>
+    </div>
+  </section>
 
-      <section id="tab-chat" class="card hidden">
-        <div id="chatBox" class="chat-box"></div>
-        <textarea id="msgInput" class="msg-area" rows="2" placeholder="Напиши сообщение (до 2 строк)..."></textarea>
-        <input id="sysInput" class="sys-line" type="text" placeholder="Системное сообщение (1 строка, необязательно)..." />
-        <div class="row">
-          <button class="btn" onclick="sendChat()">Отправить</button>
-          <button class="btn sec" onclick="clearChat()">Очистить</button>
-        </div>
-      </section>
+  <!-- Раздел: Как вас зовут -->
+  <section id="view-name" class="page-card hidden">
+    <h3 style="margin-top:0;">Как вас зовут</h3>
+    <input id="nameInput" class="field" type="text" />
+    <div>
+      <button class="btn-primary" onclick="saveName()">Отправить</button>
+    </div>
+  </section>
 
-      <section id="tab-admin" class="card hidden">
-        <h3 style="margin-top:0;">Админ-панель</h3>
-        <p>Доступ открыт для администратора.</p>
-      </section>
-    </main>
+  <!-- Раздел: Админ-панель -->
+  <section id="view-admin" class="page-card hidden">
+    <h3 style="margin-top:0;">Админ-панель</h3>
+    <p style="color:#475569; margin-bottom:0;">Доступ открыт для администратора.</p>
+  </section>
+
+  <!-- Нижняя строка ввода -->
+  <div id="composerBar" class="composer-wrap">
+    <div class="composer-inner">
+      <input
+        id="taskInput"
+        class="task-input"
+        type="text"
+        placeholder="Опишите задачу..."
+        onkeydown="if(event.key==='Enter'){sendTask();}"
+      />
+      <button class="send-circle" onclick="sendTask()" aria-label="Отправить">↑</button>
+    </div>
   </div>
 
   <script>
-    let user = {
+    let userState = {
       email: '',
       method: '',
       role: 'guest',
       name: ''
     };
 
-    function updateStatus() {
-      const box = document.getElementById('statusBox');
-      const authText = user.email ? `${user.email} (${user.method})` : (user.method || 'не выполнен');
-      const nameText = user.name ? `<br />Имя: ${user.name}` : '';
-      box.innerHTML = `Статус: ${authText}${nameText}<br />Роль: ${user.role}`;
-      document.getElementById('admBtn').classList.toggle('hidden', user.role !== 'admin');
+    function toggleDrawer(open) {
+      document.getElementById('drawer').classList.toggle('hidden', !open);
+      document.getElementById('drawerBackdrop').classList.toggle('hidden', !open);
     }
 
-    function openTab(tabName, btnEl) {
-      if (tabName === 'admin' && user.role !== 'admin') return;
-      ['home', 'auth', 'name', 'chat', 'admin'].forEach(t => {
-        document.getElementById('tab-' + t).classList.toggle('hidden', t !== tabName);
+    function renderDrawerStatus() {
+      const box = document.getElementById('drawerStatus');
+      const authPart = userState.email
+        ? `${userState.email} (${userState.method})`
+        : (userState.method || 'не выполнен');
+      const namePart = userState.name ? `<br />Имя: ${userState.name}` : '';
+      box.innerHTML = `Статус: ${authPart}${namePart}<br />Роль: ${userState.role}`;
+      document.getElementById('adminMenuBtn').classList.toggle('hidden', userState.role !== 'admin');
+    }
+
+    function openView(viewName) {
+      if (viewName === 'admin' && userState.role !== 'admin') return;
+      ['chat', 'home', 'auth', 'name', 'admin'].forEach(v => {
+        document.getElementById('view-' + v).classList.toggle('hidden', v !== viewName);
       });
-      document.querySelectorAll('.menu-btn').forEach(b => b.classList.remove('active'));
-      const btn = btnEl || document.querySelector(`.menu-btn[data-tab="${tabName}"]`);
-      if (btn) btn.classList.add('active');
+      document.getElementById('composerBar').classList.toggle('hidden', viewName !== 'chat');
+      document.querySelectorAll('.drawer-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === viewName);
+      });
+      toggleDrawer(false);
     }
 
     function goToAskName(method) {
-      user.method = method;
+      userState.method = method;
       if (method === 'google') {
-        user.email = '';
-        user.role = 'user';
+        userState.email = '';
+        userState.role = 'user';
       }
-      updateStatus();
-      ['home', 'auth', 'chat', 'admin'].forEach(t => {
-        document.getElementById('tab-' + t).classList.add('hidden');
-      });
-      document.querySelectorAll('.menu-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById('tab-name').classList.remove('hidden');
+      renderDrawerStatus();
+      openView('name');
       const inp = document.getElementById('nameInput');
       inp.value = '';
       inp.focus();
     }
 
-    function submitEmail() {
+    function loginWithEmail() {
       const email = document.getElementById('emailInput').value.trim().toLowerCase();
       if (!email) return;
-      user.email = email;
-      user.role = email === 'admin@test.ru' ? 'admin' : 'user';
+      userState.email = email;
+      userState.role = email === 'admin@test.ru' ? 'admin' : 'user';
       goToAskName('email-login');
     }
 
-    function submitName() {
-      const name = document.getElementById('nameInput').value.trim();
-      if (!name) return;
-      user.name = name;
-      updateStatus();
-
-      const chatBox = document.getElementById('chatBox');
-      chatBox.textContent = `ИИ: Приветствую, ${name}! Начнём?\n\n`;
-      openTab('chat', document.querySelector('.menu-btn[data-tab="chat"]'));
+    function loginWithGoogle() {
+      goToAskName('google');
     }
 
-    async function sendChat() {
-      const msgEl = document.getElementById('msgInput');
-      const sysEl = document.getElementById('sysInput');
-      const m = msgEl.value.split('\n').slice(0, 2).join('\n').trim();
-      const s = sysEl.value.replace(/[\r\n]+/g, ' ').trim();
-      if (!m && !s) return;
+    function saveName() {
+      const name = document.getElementById('nameInput').value.trim();
+      if (!name) return;
+      userState.name = name;
+      renderDrawerStatus();
 
-      const chatBox = document.getElementById('chatBox');
-      const who = user.name || 'Вы';
-      if (s) chatBox.textContent += `[SYS] ${s}\n`;
-      if (m) chatBox.textContent += `${who}: ${m}\n`;
+      const chatMain = document.getElementById('view-chat');
+      chatMain.innerHTML = '';
+      appendAiMessage(`Приветствую, ${name}! Начнём?`, true);
+      openView('chat');
+    }
 
-      msgEl.value = '';
-      sysEl.value = '';
+    function newChat() {
+      const chatMain = document.getElementById('view-chat');
+      chatMain.innerHTML = '';
+      if (userState.name) {
+        appendAiMessage(`Приветствую, ${userState.name}! Начнём?`, true);
+      }
+      openView('chat');
+    }
+
+    function appendUserMessage(text) {
+      const chatMain = document.getElementById('view-chat');
+      const row = document.createElement('div');
+      row.className = 'msg-row-user';
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble-user';
+      bubble.textContent = text;
+      row.appendChild(bubble);
+      chatMain.appendChild(row);
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+
+    function appendAiMessage(text, isGreeting = false) {
+      const chatMain = document.getElementById('view-chat');
+      const block = document.createElement('div');
+      block.className = 'msg-block-ai';
+
+      const bubble = document.createElement('div');
+      bubble.className = isGreeting ? 'bubble-ai greeting' : 'bubble-ai';
+      bubble.textContent = text;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'copy-btn';
+      copyBtn.textContent = 'Копировать';
+      copyBtn.onclick = () => {
+        navigator.clipboard?.writeText(text).catch(() => {});
+        copyBtn.textContent = 'Скопировано';
+        setTimeout(() => { copyBtn.textContent = 'Копировать'; }, 1200);
+      };
+
+      block.appendChild(bubble);
+      block.appendChild(copyBtn);
+      chatMain.appendChild(block);
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+
+    async function sendTask() {
+      const inp = document.getElementById('taskInput');
+      const text = inp.value.trim();
+      if (!text) return;
+      inp.value = '';
+
+      appendUserMessage(text);
 
       try {
-        const r = await fetch('/api/chat', {
+        const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            message: m,
-            system: s,
-            user_name: user.name
+            message: text,
+            user_name: userState.name
           })
         });
-        const d = await r.json();
-        chatBox.textContent += `ИИ: ${d.reply || ''}\n\n`;
+        const data = await res.json();
+        appendAiMessage(data.reply || `Принято${userState.name ? ', ' + userState.name : ''}.`);
       } catch (e) {
-        chatBox.textContent += `ИИ: Принято, ${who}.\n\n`;
+        appendAiMessage(`Принято${userState.name ? ', ' + userState.name : ''}.`);
       }
-      chatBox.scrollTop = chatBox.scrollHeight;
-    }
-
-    function clearChat() {
-      const chatBox = document.getElementById('chatBox');
-      chatBox.textContent = user.name ? `ИИ: Приветствую, ${user.name}! Начнём?\n\n` : '';
     }
   </script>
 </body>
