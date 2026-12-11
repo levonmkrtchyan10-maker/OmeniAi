@@ -96,8 +96,15 @@ def has_key(m):
 
 
 def post(url, headers, body):
-    req = urllib.request.Request(url, json.dumps(body).encode(),
-                                 {"Content-Type": "application/json", **headers})
+    req = urllib.request.Request(
+        url,
+        json.dumps(body).encode(),
+        {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            **headers,
+        },
+    )
     with urllib.request.urlopen(req, timeout=240) as r:
         return json.load(r)
 
@@ -485,7 +492,7 @@ async function api(p,body,retry=1){
  return r.json()}
 function drawer(){
  const ok=models.filter(m=>m.key);
- $('#ml').innerHTML=(ok.length?'':'<p style="color:var(--er);font-size:14px;margin:0 0 8px">Нет подключённых моделей. Добавьте API-ключи в Render → Environment.</p>')
+ $('#ml').innerHTML=(ok.length?'':'<p style="color:var(--er);font-size:14px;margin:0 0 8px">Нет подключённых моделей. Добавьте API-ключи в настройках сервера (Render → Environment).</p>')
  +models.map(m=>`<div class="mrow ${m.key?'on':'off'}" style="cursor:default"><span class="dot" style="background:${col(m.name)}"></span><span class="nm">${m.name}${m.key?'':'<br><small>нет API-ключа</small>'}</span></div>`).join('')}
 function newChat(){if(busy)return;chat=[];save();document.body.classList.remove('open');render()}
 function render(keep){
