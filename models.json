@@ -1,0 +1,75 @@
+[
+  {
+    "name": "Llama 3.3 70B · Groq",
+    "provider": "groq",
+    "id": "llama-3.3-70b-versatile",
+    "kind": "text"
+  },
+  {
+    "name": "GPT-OSS 120B · Groq",
+    "provider": "groq",
+    "id": "openai/gpt-oss-120b",
+    "kind": "text"
+  },
+  {
+    "name": "Gemini Flash (бесплатно)",
+    "provider": "gemini",
+    "id": "gemini-2.5-flash",
+    "kind": "text"
+  },
+  {
+    "name": "Mistral Small",
+    "provider": "mistral",
+    "id": "mistral-small-latest",
+    "kind": "text"
+  },
+  {
+    "name": "Llama 70B · Cerebras",
+    "provider": "cerebras",
+    "id": "llama-3.3-70b",
+    "kind": "text"
+  },
+  {
+    "name": "GLM Flash",
+    "provider": "zai",
+    "id": "glm-4.7-flash",
+    "kind": "text"
+  },
+  {
+    "name": "OpenRouter Auto-Free",
+    "provider": "openrouter",
+    "id": "openrouter/free",
+    "kind": "text"
+  },
+  {
+    "name": "GPT-OSS 120B · OpenRouter",
+    "provider": "openrouter",
+    "id": "openai/gpt-oss-120b:free",
+    "kind": "text"
+  },
+  {
+    "name": "Gemma 4 31B · OpenRouter",
+    "provider": "openrouter",
+    "id": "google/gemma-4-31b-it:free",
+    "kind": "text"
+  },
+  {
+    "name": "Qwen3 Next 80B · OpenRouter",
+    "provider": "openrouter",
+    "id": "qwen/qwen3-next-80b-a3b-instruct:free",
+    "kind": "text"
+  },
+  {
+    "name": "Llama 3.3 70B · OpenRouter",
+    "provider": "openrouter",
+    "id": "meta-llama/llama-3.3-70b-instruct:free",
+    "kind": "text"
+  },
+  {
+    "name": "Картинки Pollinations (без ключа)",
+    "provider": "pollinations",
+    "id": "flux",
+    "kind": "image",
+    "fallback": []
+  }
+]
