@@ -3,7 +3,7 @@
 а в основной чат приходит только итоговый ответ.
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
 """
-import hmac, json, os, threading, time, uuid, urllib.error, urllib.request, urllib.parse
+import hmac, html, json, os, re, threading, time, uuid, urllib.error, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
 
@@ -109,12 +109,109 @@ def post(url, headers, body):
         return json.load(r)
 
 
+def fetch_text(url, timeout=12):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+def google_search(query, max_results=6):
+    """Ищет актуальную информацию через Google Custom Search API (если заданы ключи)
+    либо через открытый поиск веб-страниц с очисткой сниппетов.
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+    api_key = os.environ.get("GOOGLE_SEARCH_API_KEY", "").strip()
+    cx = os.environ.get("GOOGLE_SEARCH_CX", "").strip()
+    results = []
+
+    if api_key and cx:
+        try:
+            url = (
+                "https://www.googleapis.com/customsearch/v1?key=%s&cx=%s&q=%s&num=%d"
+                % (urllib.parse.quote(api_key), urllib.parse.quote(cx), urllib.parse.quote(q), min(10, max_results))
+            )
+            raw = fetch_text(url, timeout=12)
+            data = json.loads(raw)
+            for item in data.get("items", [])[:max_results]:
+                results.append({
+                    "title": item.get("title", ""),
+                    "url": item.get("link", ""),
+                    "snippet": item.get("snippet", ""),
+                })
+            if results:
+                return results
+        except Exception:
+            pass
+
+    try:
+        g_url = "https://www.google.com/search?q=%s&hl=ru&num=%d" % (urllib.parse.quote(q), max_results + 2)
+        page = fetch_text(g_url, timeout=12)
+        for m in re.finditer(r'<a[^>]+href="/url\?q=([^&"]+)[^"]*"[^>]*>(.*?)</a>', page, re.S):
+            link = urllib.parse.unquote(m.group(1))
+            if not link.startswith("http") or "google.com" in link:
+                continue
+            title = html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+            tail = page[m.end():m.end() + 900]
+            snip_m = re.search(r'class="[^"]*(?:VwiC3b|s3v9rd|BNeawe)[^"]*"[^>]*>(.*?)</div>', tail, re.S)
+            snippet = html.unescape(re.sub(r"<[^>]+>", " ", snip_m.group(1) if snip_m else "")).strip()
+            snippet = re.sub(r"\s+", " ", snippet)
+            if title and len(title) > 2:
+                results.append({"title": title[:140], "url": link[:300], "snippet": snippet[:320]})
+            if len(results) >= max_results:
+                break
+    except Exception:
+        pass
+
+    if not results:
+        try:
+            ddg_url = "https://html.duckduckgo.com/html/?q=%s" % urllib.parse.quote(q)
+            page = fetch_text(ddg_url, timeout=12)
+            for block in re.finditer(
+                r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?<a[^>]+class="result__snippet"[^>]*>(.*?)</a>',
+                page,
+                re.S,
+            ):
+                link = urllib.parse.unquote(block.group(1))
+                if "uddg=" in link:
+                    parsed = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+                    if "uddg" in parsed:
+                        link = parsed["uddg"][0]
+                title = html.unescape(re.sub(r"<[^>]+>", "", block.group(2))).strip()
+                snippet = html.unescape(re.sub(r"<[^>]+>", " ", block.group(3))).strip()
+                snippet = re.sub(r"\s+", " ", snippet)
+                if title:
+                    results.append({"title": title[:140], "url": link[:300], "snippet": snippet[:320]})
+                if len(results) >= max_results:
+                    break
+        except Exception:
+            pass
+
+    return results
+
+
+def format_search_context(results):
+    if not results:
+        return ""
+    lines = ["Результаты поиска Google (используй эти данные для точного и актуального ответа):"]
+    for idx, r in enumerate(results, 1):
+        lines.append(f"{idx}. {r.get('title') or 'Источник'} ({r.get('url') or ''})\n   {r.get('snippet') or ''}")
+    return "\n\n" + "\n".join(lines)
+
+
 def ask(m, system, prompt):
     p, key = m["provider"], os.environ.get(KEYS.get(m["provider"], ""), "")
     if p == "anthropic":
         d = post("https://api.anthropic.com/v1/messages",
                  {"x-api-key": key, "anthropic-version": "2023-06-01"},
-                 {"model": m["id"], "max_tokens": 2000, "system": system,
+                 {"model": m["id"], "max_tokens": 3000, "system": system,
                   "messages": [{"role": "user", "content": prompt}]})
         return "".join(b.get("text", "") for b in d["content"])
     if p == "gemini":
@@ -259,10 +356,10 @@ def format_attachments(attachments):
     return "\n\nПрикреплённые материалы:\n" + "\n---\n".join(parts)
 
 
-def mkbase(history, task, attachments=None):
+def mkbase(history, task, attachments=None, search_ctx=""):
     ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-6:])
     att = format_attachments(attachments)
-    return "Контекст диалога:\n%s\n\nЗадача пользователя: %s%s" % (ctx or "(нет)", task, att)
+    return "Контекст диалога:\n%s\n\nЗадача пользователя: %s%s%s" % (ctx or "(нет)", task, att, search_ctx or "")
 
 
 LANG_NAMES = {
@@ -338,14 +435,23 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
             job["done"] = True
             return
+
+        search_results = google_search(task, max_results=6)
+        search_ctx = format_search_context(search_results)
         lname = lang_label(lang)
+        base_prompt = mkbase(history, task, attachments, search_ctx=search_ctx)
+
         if mode == "fast" and fm:
-            out = safe(fm, f"Отвечай точно и кратко на {lname} языке.", mkbase(history, task, attachments), job, task=task)[0]
+            sys_fast = (
+                f"Отвечай подробно, живо и структурированно на {lname} языке, а не одним сухим предложением. "
+                "Если в контексте есть результаты поиска Google, опирайся на них как на актуальные данные и не ссылайся на устаревшее отсечение знаний."
+            )
+            out = safe(fm, sys_fast, base_prompt, job, task=task)[0]
             job["final"] = "" if cancelled(job) else out
             job["done"] = True
             return
         part = names or [m["name"] for m in keyed[:COUNCIL_MAX]]
-        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, lang, attachments)
+        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, lang, attachments, search_ctx=search_ctx)
     except Exception as e:
         err_msg = str(e)[:200]
         log_error("run", err_msg, task=task)
@@ -353,13 +459,16 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         job["done"] = True
 
 
-def council(job, task, history, names, editor, rounds, lang="ru", attachments=None):
+def council(job, task, history, names, editor, rounds, lang="ru", attachments=None, search_ctx=""):
     ev = job["events"]
     models = [m for m in load() if m["name"] in names and has_key(m)]
     job["names"] = [m["name"] for m in models]
-    base = mkbase(history, task, attachments)
+    base = mkbase(history, task, attachments, search_ctx=search_ctx)
     lname = lang_label(lang)
-    sys1 = f"Ты участник совета ИИ. Дай сильный, точный ответ на {lname} языке. Кратко и по делу."
+    sys1 = (
+        f"Ты участник совета ИИ. Дай развёрнутый, точный и содержательный ответ на {lname} языке с деталями, "
+        "пояснениями и выводами — не ограничивайся одним предложением. Используй результаты поиска, если они приведены."
+    )
     answers = {}
     ev.append({"who": "Комната", "text": "Раунд 1: каждая модель отвечает самостоятельно"})
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
@@ -377,8 +486,10 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
         ev.append({"who": "Комната", "text": "Раунд %d: критика и улучшение" % r})
         alive = [m for m in models if m["name"] in answers]
         board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
-        sys2 = (f"Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
-                f"и напиши улучшенный ответ на {lname} языке. Сначала одна строка 'Критика:' затем 'Ответ:'.")
+        sys2 = (
+            f"Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
+            f"и напиши развёрнутый, улучшенный ответ на {lname} языке. Сначала одна строка 'Критика:' затем 'Ответ:'."
+        )
         with ThreadPoolExecutor(min(8, len(alive))) as ex:
             res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, job, task=task)), alive))
         if cancelled(job):
@@ -398,9 +509,11 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
     else:
         ev.append({"who": "Комната", "text": "Редактор (%s) собирает итог" % ed["name"]})
         board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
-        job["final"] = safe(ed, f"Ты главный редактор совета ИИ. Собери из ответов один лучший итог на {lname} языке, "
-                                "без упоминания совета и моделей. Исправь ошибки.",
-                            base + "\n\nМатериалы:\n" + board, job, task=task)[0]
+        sys_ed = (
+            f"Ты главный редактор совета ИИ. Собери из ответов и данных поиска один цельный, подробный и живой итог "
+            f"на {lname} языке, без упоминания совета и моделей. Пиши развёрнуто, с фактами, структурой и практическими деталями."
+        )
+        job["final"] = safe(ed, sys_ed, base + "\n\nМатериалы:\n" + board, job, task=task)[0]
     job["done"] = True
 
 
@@ -555,7 +668,7 @@ def icon_png(n):
     return _PNG[n]
 
 
-SW = r"""const C='syntrating-v6';
+SW = r"""const C='syntrating-v7';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/','/icon.svg','/manifest.json'])));self.skipWaiting()});
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.pathname.startsWith('/api/'))return;
@@ -574,7 +687,7 @@ PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 @media(prefers-color-scheme:dark){:root{--bg:#0e121b;--pn:#161b26;--pn2:#1d2332;--tx:#ecf0f7;--mu:#8f9bb0;--ln:#262e3f;--ac:#8b9cff;--as:#1e2644;--sh:0 6px 22px rgba(0,0,0,.32)}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;margin:0}
-body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:15.5px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:15.5px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
 button,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 .ico{width:18px;height:18px;display:block;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
@@ -607,10 +720,10 @@ header button{background:none;border:0;padding:5px 7px;border-radius:8px;display
 .u .att-chip{background:#ffffff24;border-color:#ffffff40;color:#fff}
 .att-chip button{background:none;border:0;color:var(--mu);padding:0 2px;font-size:14px;line-height:1}
 .att-chip button:hover{color:var(--er)}
-.a{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 6px;background:var(--pn);border:1px solid var(--ln);border-radius:16px;padding:14px 16px;box-shadow:var(--sh)}
+.a{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 6px;background:var(--pn);border:1px solid var(--ln);border-radius:16px;padding:15px 17px;box-shadow:var(--sh)}
 .a pre{white-space:pre;overflow-x:auto;background:var(--pn2);border:1px solid var(--ln);border-radius:10px;padding:10px;font-size:13.5px}
 .a code{background:var(--as);padding:1px 5px;border-radius:5px;font-size:.9em}.a pre code{background:none;padding:0}
-.a h4{margin:10px 0 4px;font-size:15.5px}.a ul{margin:4px 0;padding-left:22px}
+.a h4{margin:12px 0 4px;font-size:15.5px}.a ul{margin:4px 0;padding-left:22px}
 .tools{display:flex;gap:14px;margin:4px 2px 10px}.tools button{background:none;border:0;color:var(--mu);font-size:12.5px;padding:2px 0;display:inline-flex;align-items:center;gap:4px}
 .tools button:hover{color:var(--ac)}
 .tools button.rep:hover{color:var(--er)}
@@ -624,15 +737,17 @@ header button{background:none;border:0;padding:5px 7px;border-radius:8px;display
 .ex:hover{border-color:var(--ac)}
 .composer{padding:10px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--ln)}
 .cw{max-width:780px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:8px}
-.bar{display:flex;gap:7px;align-items:flex-end}
-.ibtn{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:var(--pn);color:var(--tx);display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
+.input-row{display:flex;gap:8px;align-items:flex-end;width:100%}
+.sub-row{display:flex;gap:7px;align-items:center;justify-content:space-between}
+.sub-left{display:flex;gap:7px;align-items:center}
+.ibtn{width:38px;height:38px;border-radius:50%;border:1px solid var(--ln);background:var(--pn);color:var(--tx);display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
 .ibtn:hover{border-color:var(--ac)}
 .ibtn.on{background:var(--ok);border-color:var(--ok);color:#fff}
 .ibtn.rec{background:var(--er);border-color:var(--er);color:#fff}
-textarea{flex:1;resize:none;max-height:40vh;padding:11px 15px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none;box-shadow:var(--sh)}
+textarea{flex:1;width:100%;resize:none;max-height:40vh;padding:12px 16px;border:1px solid var(--ln);border-radius:18px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none;box-shadow:var(--sh)}
 textarea:focus{border-color:var(--ac)}
-#b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
-#b.stop{background:var(--er);font-size:14px}
+#b{height:44px;min-width:44px;padding:0 16px;border-radius:16px;border:0;background:var(--ac);color:#fff;font-size:14px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
+#b.stop{background:var(--er)}
 #b:disabled{opacity:.45}
 .live-strip{display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;border-radius:12px;background:var(--as);border:1px solid var(--ac);font-size:13px}
 .live-strip.on{display:flex}
@@ -702,18 +817,25 @@ select:focus,.mtxt:focus{border-color:var(--ac)}
   </div>
   <div id="attDraft" class="att-list" style="margin-top:0"></div>
   <input id="fileInp" type="file" multiple accept="image/*,video/*,audio/*,.txt,.md,.py,.js,.html,.css,.json,.csv,.xml,.yaml,.yml,.log,.ts,.tsx,.jsx,.c,.cpp,.h,.java,.go,.rs,.sh" style="display:none">
-  <div class="bar">
-   <button id="attBtn" class="ibtn" type="button" title="Прикрепить файл, фото или видео" aria-label="Прикрепить">
-    <svg class="ico" viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+  <div class="input-row">
+   <textarea id="t" rows="1" placeholder="Опишите задачу или вопрос для поиска…"></textarea>
+  </div>
+  <div class="sub-row">
+   <div class="sub-left">
+    <button id="attBtn" class="ibtn" type="button" title="Прикрепить файл, фото или видео" aria-label="Прикрепить">
+     <svg class="ico" viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+    </button>
+    <button id="micBtn" class="ibtn" type="button" title="Голосовой ввод" aria-label="Голосовой ввод">
+     <svg class="ico" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+    </button>
+    <button id="liveBtn" class="ibtn" type="button" title="Live чат" aria-label="Live чат">
+     <svg class="ico" viewBox="0 0 24 24"><line x1="5" y1="9" x2="5" y2="15"/><line x1="9" y1="5" x2="9" y2="19"/><line x1="13" y1="7" x2="13" y2="17"/><line x1="17" y1="4" x2="17" y2="20"/><line x1="21" y1="9" x2="21" y2="15"/></svg>
+    </button>
+   </div>
+   <button id="b" type="submit" aria-label="Найти и отправить">
+    <svg id="sendIco" class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+    <span id="sendTxt">Найти</span>
    </button>
-   <button id="micBtn" class="ibtn" type="button" title="Голосовой ввод" aria-label="Голосовой ввод">
-    <svg class="ico" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
-   </button>
-   <button id="liveBtn" class="ibtn" type="button" title="Live чат" aria-label="Live чат">
-    <svg class="ico" viewBox="0 0 24 24"><line x1="5" y1="9" x2="5" y2="15"/><line x1="9" y1="5" x2="9" y2="19"/><line x1="13" y1="7" x2="13" y2="17"/><line x1="17" y1="4" x2="17" y2="20"/><line x1="21" y1="9" x2="21" y2="15"/></svg>
-   </button>
-   <textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>
-   <button id="b" type="submit" aria-label="Отправить">↑</button>
   </div>
  </div></form>
 </main>
@@ -808,11 +930,11 @@ const ICONS={
 };
 const attIcon=kind=>ICONS[kind]||ICONS.file;
 const I18N={
- ru:{newChat:'Новый чат',savedChats:'Сохранённые чаты',clearAll:'Очистить',settings:'Настройки',adminPanel:'Админ-панель',lang:'Язык ответа и интерфейса',mode:'Режим работы',mAuto:'Авто (быстро / совет / арт)',mCouncil:'Всегда совет ИИ',mFast:'Только быстрый ответ',rounds:'Раундов обсуждения',done:'Готово',ph:'Опишите задачу…',emptyH:'Задайте задачу',emptyP:'Получите готовый ответ на вашу задачу.',copy:'Копировать',copied:'Скопировано',report:'Пожаловаться',reported:'Жалоба отправлена',reportTitle:'Жалоба на ответ',reportReason:'Причина',rWrong:'Неверный или неточный ответ',rError:'Ошибка или обрыв генерации',rLang:'Не тот язык или формат',rOther:'Другое',reportComment:'Комментарий (необязательно)',sendReport:'Отправить жалобу',stopped:'Генерация остановлена.',thinking:'Думаю…',drawing:'Рисую…',liveOn:'Live чат: говорите, ответ озвучится',liveStop:'Выйти',voiceErr:'Голосовой ввод не поддерживается в этом браузере.'},
- en:{newChat:'New chat',savedChats:'Saved chats',clearAll:'Clear',settings:'Settings',adminPanel:'Admin panel',lang:'Language',mode:'Mode',mAuto:'Auto (fast / council / art)',mCouncil:'Always AI council',mFast:'Fast reply only',rounds:'Discussion rounds',done:'Done',ph:'Describe your task…',emptyH:'Start a task',emptyP:'Get a clear final answer for your task.',copy:'Copy',copied:'Copied',report:'Report',reported:'Report sent',reportTitle:'Report response',reportReason:'Reason',rWrong:'Incorrect or inaccurate answer',rError:'Error or cut-off response',rLang:'Wrong language or format',rOther:'Other',reportComment:'Comment (optional)',sendReport:'Send report',stopped:'Generation stopped.',thinking:'Thinking…',drawing:'Drawing…',liveOn:'Live chat: speak, replies are spoken aloud',liveStop:'Exit',voiceErr:'Voice input is not supported in this browser.'},
- hy:{newChat:'Նոր զրույց',savedChats:'Պահպանված զրույցներ',clearAll:'Մաքրել',settings:'Կարգավորումներ',adminPanel:'Ադմին վահանակ',lang:'Լեզու',mode:'Աշխատանքի ռեժիմ',mAuto:'Ավտո (արագ / խորհուրդ / նկար)',mCouncil:'Միշտ AI խորհուրդ',mFast:'Միայն արագ պատասխան',rounds:'Քննարկման փուլեր',done:'Պատրաստ է',ph:'Նկարագրեք առաջադրանքը…',emptyH:'Տվեք առաջադրանք',emptyP:'Ստացեք պատրաստի պատասխան ձեր առաջադրանքին։',copy:'Պատճենել',copied:'Պատճենվեց',report:'Բողոքել',reported:'Բողոքն ուղարկվեց',reportTitle:'Բողոք պատասխանի վերաբերյալ',reportReason:'Պատճառ',rWrong:'Սխալ կամ ոչ ճշգրիտ պատասխան',rError:'Սխալ կամ ընդհատված պատասխան',rLang:'Այլ լեզու կամ ձևաչափ',rOther:'Այլ',reportComment:'Մեկնաբանություն (ըստ ցանկության)',sendReport:'Ուղարկել բողոքը',stopped:'Գեներացումը կանգնեցվեց։',thinking:'Մտածում եմ…',drawing:'Նկարում եմ…',liveOn:'Live զրույց. խոսեք, պատասխանը կհնչեցվի',liveStop:'Դուրս գալ',voiceErr:'Ձայնային մուտքը չի աջակցվում այս բրաուզերում։'},
- de:{newChat:'Neuer Chat',savedChats:'Gespeicherte Chats',clearAll:'Leeren',settings:'Einstellungen',adminPanel:'Admin-Bereich',lang:'Sprache',mode:'Modus',mAuto:'Auto (schnell / Rat / Bild)',mCouncil:'Immer KI-Rat',mFast:'Nur schnelle Antwort',rounds:'Diskussionsrunden',done:'Fertig',ph:'Aufgabe beschreiben…',emptyH:'Aufgabe stellen',emptyP:'Erhalte direkt eine fundierte Antwort.',copy:'Kopieren',copied:'Kopiert',report:'Melden',reported:'Meldung gesendet',reportTitle:'Antwort melden',reportReason:'Grund',rWrong:'Falsche oder ungenaue Antwort',rError:'Fehler oder abgebrochene Antwort',rLang:'Falsche Sprache oder Format',rOther:'Sonstiges',reportComment:'Kommentar (optional)',sendReport:'Meldung senden',stopped:'Generierung gestoppt.',thinking:'Denke nach…',drawing:'Zeichne…',liveOn:'Live-Chat: sprich, Antworten werden vorgelesen',liveStop:'Beenden',voiceErr:'Spracheingabe wird in diesem Browser nicht unterstützt.'},
- es:{newChat:'Nuevo chat',savedChats:'Chats guardados',clearAll:'Borrar',settings:'Ajustes',adminPanel:'Panel de admin',lang:'Idioma',mode:'Modo',mAuto:'Auto (rápido / consejo / arte)',mCouncil:'Siempre consejo IA',mFast:'Solo respuesta rápida',rounds:'Rondas de debate',done:'Listo',ph:'Describe la tarea…',emptyH:'Haz una pregunta',emptyP:'Obtén una respuesta clara para tu tarea.',copy:'Copiar',copied:'Copiado',report:'Reportar',reported:'Reporte enviado',reportTitle:'Reportar respuesta',reportReason:'Motivo',rWrong:'Respuesta incorrecta o imprecisa',rError:'Error o respuesta incompleta',rLang:'Idioma o formato incorrecto',rOther:'Otro',reportComment:'Comentario (opcional)',sendReport:'Enviar reporte',stopped:'Generación detenida.',thinking:'Pensando…',drawing:'Dibujando…',liveOn:'Chat en vivo: habla, se leerán las respuestas',liveStop:'Salir',voiceErr:'La entrada por voz no es compatible con este navegador.'}
+ ru:{newChat:'Новый чат',savedChats:'Сохранённые чаты',clearAll:'Очистить',settings:'Настройки',adminPanel:'Админ-панель',lang:'Язык ответа и интерфейса',mode:'Режим работы',mAuto:'Авто (быстро / совет / арт)',mCouncil:'Всегда совет ИИ',mFast:'Только быстрый ответ',rounds:'Раундов обсуждения',done:'Готово',ph:'Опишите задачу или вопрос для поиска…',searchBtn:'Найти',stopBtn:'Стоп',emptyH:'Задайте задачу',emptyP:'Совет ИИ проверит данные в поиске и даст развёрнутый ответ.',copy:'Копировать',copied:'Скопировано',report:'Пожаловаться',reported:'Жалоба отправлена',reportTitle:'Жалоба на ответ',reportReason:'Причина',rWrong:'Неверный или неточный ответ',rError:'Ошибка или обрыв генерации',rLang:'Не тот язык или формат',rOther:'Другое',reportComment:'Комментарий (необязательно)',sendReport:'Отправить жалобу',stopped:'Генерация остановлена.',thinking:'Ищу и анализирую…',drawing:'Рисую…',liveOn:'Live чат: говорите, ответ озвучится',liveStop:'Выйти',voiceErr:'Голосовой ввод не поддерживается в этом браузере.'},
+ en:{newChat:'New chat',savedChats:'Saved chats',clearAll:'Clear',settings:'Settings',adminPanel:'Admin panel',lang:'Language',mode:'Mode',mAuto:'Auto (fast / council / art)',mCouncil:'Always AI council',mFast:'Fast reply only',rounds:'Discussion rounds',done:'Done',ph:'Describe your task or search query…',searchBtn:'Search',stopBtn:'Stop',emptyH:'Start a task',emptyP:'The council checks search results and gives a detailed answer.',copy:'Copy',copied:'Copied',report:'Report',reported:'Report sent',reportTitle:'Report response',reportReason:'Reason',rWrong:'Incorrect or inaccurate answer',rError:'Error or cut-off response',rLang:'Wrong language or format',rOther:'Other',reportComment:'Comment (optional)',sendReport:'Send report',stopped:'Generation stopped.',thinking:'Searching & thinking…',drawing:'Drawing…',liveOn:'Live chat: speak, replies are spoken aloud',liveStop:'Exit',voiceErr:'Voice input is not supported in this browser.'},
+ hy:{newChat:'Նոր զրույց',savedChats:'Պահպանված զրույցներ',clearAll:'Մաքրել',settings:'Կարգավորումներ',adminPanel:'Ադմին վահանակ',lang:'Լեզու',mode:'Աշխատանքի ռեժիմ',mAuto:'Ավտո (արագ / խորհուրդ / նկար)',mCouncil:'Միշտ AI խորհուրդ',mFast:'Միայն արագ պատասխան',rounds:'Քննարկման փուլեր',done:'Պատրաստ է',ph:'Նկարագրեք առաջադրանքը կամ որոնման հարցը…',searchBtn:'Գտնել',stopBtn:'Կանգնեցնել',emptyH:'Տվեք առաջադրանք',emptyP:'Խորհուրդը կստուգի որոնման տվյալները և կտա մանրամասն պատասխան։',copy:'Պատճենել',copied:'Պատճենվեց',report:'Բողոքել',reported:'Բողոքն ուղարկվեց',reportTitle:'Բողոք պատասխանի վերաբերյալ',reportReason:'Պատճառ',rWrong:'Սխալ կամ ոչ ճշգրիտ պատասխան',rError:'Սխալ կամ ընդհատված պատասխան',rLang:'Այլ լեզու կամ ձևաչափ',rOther:'Այլ',reportComment:'Մեկնաբանություն (ըստ ցանկության)',sendReport:'Ուղարկել բողոքը',stopped:'Գեներացումը կանգնեցվեց։',thinking:'Որոնում և վերլուծություն…',drawing:'Նկարում եմ…',liveOn:'Live զրույց. խոսեք, պատասխանը կհնչեցվի',liveStop:'Դուրս գալ',voiceErr:'Ձայնային մուտքը չի աջակցվում այս բրաուզերում։'},
+ de:{newChat:'Neuer Chat',savedChats:'Gespeicherte Chats',clearAll:'Leeren',settings:'Einstellungen',adminPanel:'Admin-Bereich',lang:'Sprache',mode:'Modus',mAuto:'Auto (schnell / Rat / Bild)',mCouncil:'Immer KI-Rat',mFast:'Nur schnelle Antwort',rounds:'Diskussionsrunden',done:'Fertig',ph:'Aufgabe oder Suchanfrage beschreiben…',searchBtn:'Suchen',stopBtn:'Stopp',emptyH:'Aufgabe stellen',emptyP:'Der Rat prüft Suchergebnisse und liefert eine ausführliche Antwort.',copy:'Kopieren',copied:'Kopiert',report:'Melden',reported:'Meldung gesendet',reportTitle:'Antwort melden',reportReason:'Grund',rWrong:'Falsche oder ungenaue Antwort',rError:'Fehler oder abgebrochene Antwort',rLang:'Falsche Sprache oder Format',rOther:'Sonstiges',reportComment:'Kommentar (optional)',sendReport:'Meldung senden',stopped:'Generierung gestoppt.',thinking:'Suche & denke…',drawing:'Zeichne…',liveOn:'Live-Chat: sprich, Antworten werden vorgelesen',liveStop:'Beenden',voiceErr:'Spracheingabe wird in diesem Browser nicht unterstützt.'},
+ es:{newChat:'Nuevo chat',savedChats:'Chats guardados',clearAll:'Borrar',settings:'Ajustes',adminPanel:'Panel de admin',lang:'Idioma',mode:'Modo',mAuto:'Auto (rápido / consejo / arte)',mCouncil:'Siempre consejo IA',mFast:'Solo respuesta rápida',rounds:'Rondas de debate',done:'Listo',ph:'Describe la tarea o búsqueda…',searchBtn:'Buscar',stopBtn:'Detener',emptyH:'Haz una pregunta',emptyP:'El consejo revisa búsquedas y entrega una respuesta detallada.',copy:'Copiar',copied:'Copiado',report:'Reportar',reported:'Reporte enviado',reportTitle:'Reportar respuesta',reportReason:'Motivo',rWrong:'Respuesta incorrecta o imprecisa',rError:'Error o respuesta incompleta',rLang:'Idioma o formato incorrecto',rOther:'Otro',reportComment:'Comentario (opcional)',sendReport:'Enviar reporte',stopped:'Generación detenida.',thinking:'Buscando y pensando…',drawing:'Dibujando…',liveOn:'Chat en vivo: habla, se leerán las respuestas',liveStop:'Salir',voiceErr:'La entrada por voz no es compatible con este navegador.'}
 };
 const LANG_LOCALE={ru:'ru-RU',en:'en-US',hy:'hy-AM',de:'de-DE',es:'es-ES'};
 function md(s){s=esc(s);const k=[];
@@ -856,9 +978,18 @@ function applyLang(){
  render();
 }
 function syncSendBtn(){
- const b=$('#b');
- if(busy){b.classList.add('stop');b.innerHTML='■';b.setAttribute('aria-label','Остановить');b.disabled=false}
- else{b.classList.remove('stop');b.innerHTML='↑';b.setAttribute('aria-label','Отправить');b.disabled=false}
+ const b=$('#b'),txt=$('#sendTxt'),ico=$('#sendIco');
+ if(busy){
+  b.classList.add('stop');
+  if(txt)txt.textContent=tStr('stopBtn');
+  if(ico)ico.innerHTML='<rect x="6" y="6" width="12" height="12" rx="2"/>';
+  b.disabled=false;
+ }else{
+  b.classList.remove('stop');
+  if(txt)txt.textContent=tStr('searchBtn');
+  if(ico)ico.innerHTML='<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>';
+  b.disabled=false;
+ }
 }
 function openSettings(){document.body.classList.remove('open');$('#settingsModal').classList.add('open')}
 function closeSettings(){$('#settingsModal').classList.remove('open')}
@@ -1014,7 +1145,7 @@ let rec=null,listening=false,liveMode=false;
 function speakReply(txt){
  if(!window.speechSynthesis||!txt)return;
  window.speechSynthesis.cancel();
- const clean=txt.replace(/```[\s\S]*?```/g,' ').replace(/[#*`]/g,' ').slice(0,900);
+ const clean=txt.replace(/```[\s\S]*?```/g,' ').replace(/[#*`]/g,' ').slice(0,1200);
  const u=new SpeechSynthesisUtterance(clean);
  u.lang=LANG_LOCALE[cfg.lang||'ru']||'ru-RU';
  u.onend=()=>{if(liveMode&&!busy)startRec(true)};
@@ -1060,7 +1191,7 @@ function render(keep){
  const L=$('#log'),near=L.scrollHeight-L.scrollTop-L.clientHeight<140;
  let h='';
  if(!chat.length)h=`<div class="empty"><h2>${esc(tStr('emptyH'))}</h2><p>${esc(tStr('emptyP'))}</p>
- ${['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле акварели'].map(x=>`<button type="button" class="ex" data-ex="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
+ ${['Кто выиграл Лигу чемпионов 2025 года и как прошёл финал?','Придумай план запуска мобильного приложения за 30 дней','Нарисуй кота-астронавта в стиле акварели'].map(x=>`<button type="button" class="ex" data-ex="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
  chat.forEach((m,i)=>{
   if(m.role=='user'){
    const atts=(m.attachments||[]).map(a=>`<span class="att-chip">${attIcon(a.kind)} ${esc(a.name)}</span>`).join('');
