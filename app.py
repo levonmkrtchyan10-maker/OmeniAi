@@ -3,7 +3,7 @@
 а в основной чат приходит только итоговый ответ.
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
 """
-import json, os, threading, time, uuid, urllib.error, urllib.request, urllib.parse
+import hmac, json, os, threading, time, uuid, urllib.error, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
 
@@ -140,6 +140,44 @@ def gen_image(m, prompt):
 
 
 JOBS = {}
+ADMIN_LOCK = threading.Lock()
+REPORTS = []
+ERRORS = []
+STATS = {"asks": 0, "errors": 0}
+
+
+def log_error(source, detail, task="", model=""):
+    with ADMIN_LOCK:
+        STATS["errors"] += 1
+        ERRORS.append({
+            "id": uuid.uuid4().hex[:8],
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "source": str(source)[:80],
+            "model": str(model)[:80],
+            "task": str(task or "")[:240],
+            "detail": str(detail or "")[:400],
+        })
+        if len(ERRORS) > 150:
+            del ERRORS[:-150]
+
+
+def add_report(payload, ip=""):
+    with ADMIN_LOCK:
+        item = {
+            "id": uuid.uuid4().hex[:8],
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "reason": str(payload.get("reason") or "other")[:60],
+            "comment": str(payload.get("comment") or "").strip()[:500],
+            "prompt": str(payload.get("prompt") or "").strip()[:500],
+            "reply": str(payload.get("reply") or "").strip()[:800],
+            "lang": str(payload.get("lang") or "ru")[:10],
+            "mode": str(payload.get("mode") or "auto")[:20],
+            "ip": str(ip or "")[:45],
+        }
+        REPORTS.append(item)
+        if len(REPORTS) > 150:
+            del REPORTS[:-150]
+        return item
 
 
 QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity")
@@ -178,7 +216,7 @@ def fallbacks(m):
     return sorted(allm, key=lambda x: pref.index(x["name"]) if x["name"] in pref else len(pref))
 
 
-def safe(m, system, prompt, job=None):
+def safe(m, system, prompt, job=None, task=""):
     """Возвращает (текст, имя_запасной_модели или None). Лимиты обрабатываются без шума."""
     for c in [m] + fallbacks(m):
         if job and cancelled(job):
@@ -196,9 +234,12 @@ def safe(m, system, prompt, job=None):
             print("[недоступна] %s: %s" % (c["name"], str(why)[:120]), flush=True)
             DEAD[c["name"]] = time.time()
         except Exception as e:
+            err_msg = str(e)[:200]
+            log_error("model", err_msg, task=task, model=c["name"])
             if c is m:
-                return "[ошибка: %s]" % str(e)[:200], None
+                return "[ошибка: %s]" % err_msg, None
             DEAD[c["name"]] = time.time()
+    log_error("quota", "у всех моделей закончились лимиты", task=task, model=m["name"])
     return "[ошибка: у всех моделей закончились лимиты]", None
 
 
@@ -248,7 +289,7 @@ def make_images(job, task, names, lang="ru", attachments=None):
     prompt = task + format_attachments(attachments)
     if enh and not cancelled(job):
         t = safe(enh, "Преврати запрос в один подробный промпт для генератора изображений на английском "
-                      "(сюжет, стиль, свет, композиция). Верни только промпт.", prompt, job)[0]
+                      "(сюжет, стиль, свет, композиция). Верни только промпт.", prompt, job, task=task)[0]
         if t and not t.startswith("[ошибка") and not t.startswith("[остановлено"):
             prompt = t
     if cancelled(job):
@@ -256,7 +297,7 @@ def make_images(job, task, names, lang="ru", attachments=None):
         job["done"] = True
         return
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, job)[0]), models))
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, job, task=task)[0]), models))
     job["images"] = [{"who": m["name"], "url": t} if t.startswith("http") else {"who": m["name"], "error": t}
                      for m, t in res]
     job["final"] = "" if any(x.get("url") for x in job["images"]) else "Не удалось создать картинки."
@@ -286,7 +327,7 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         imgs = [m["name"] for m in allm if has_key(m) and m.get("kind") == "image"]
         fm = next((m for m in keyed if m["name"] == fast), None) or pick(keyed, FAST_PREF)
         if mode == "auto" and fm:
-            v = safe(fm, CLASSIFY, task + format_attachments(attachments), job)[0].upper()
+            v = safe(fm, CLASSIFY, task + format_attachments(attachments), job, task=task)[0].upper()
             if cancelled(job):
                 job["done"] = True
                 return
@@ -299,14 +340,16 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
             return
         lname = lang_label(lang)
         if mode == "fast" and fm:
-            out = safe(fm, f"Отвечай точно и кратко на {lname} языке.", mkbase(history, task, attachments), job)[0]
+            out = safe(fm, f"Отвечай точно и кратко на {lname} языке.", mkbase(history, task, attachments), job, task=task)[0]
             job["final"] = "" if cancelled(job) else out
             job["done"] = True
             return
         part = names or [m["name"] for m in keyed[:COUNCIL_MAX]]
         council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, lang, attachments)
     except Exception as e:
-        job["final"] = "Ошибка: %s" % str(e)[:200]
+        err_msg = str(e)[:200]
+        log_error("run", err_msg, task=task)
+        job["final"] = "Ошибка: %s" % err_msg
         job["done"] = True
 
 
@@ -320,7 +363,7 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
     answers = {}
     ev.append({"who": "Комната", "text": "Раунд 1: каждая модель отвечает самостоятельно"})
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base, job)), models))
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, job, task=task)), models))
     if cancelled(job):
         job["done"] = True
         return
@@ -337,7 +380,7 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
         sys2 = (f"Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
                 f"и напиши улучшенный ответ на {lname} языке. Сначала одна строка 'Критика:' затем 'Ответ:'.")
         with ThreadPoolExecutor(min(8, len(alive))) as ex:
-            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, job)), alive))
+            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, job, task=task)), alive))
         if cancelled(job):
             job["done"] = True
             return
@@ -350,13 +393,14 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
         return
     ed = next((m for m in models if m["name"] == editor), None) or (models[0] if models else None)
     if not ed or not answers:
-        job["final"] = "Нет ответов: проверьте API-ключи и id моделей (см. комнату обсуждения)."
+        log_error("council", "нет ответов от моделей", task=task, model=editor or "")
+        job["final"] = "Нет ответов: проверьте API-ключи и id моделей."
     else:
         ev.append({"who": "Комната", "text": "Редактор (%s) собирает итог" % ed["name"]})
         board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
         job["final"] = safe(ed, f"Ты главный редактор совета ИИ. Собери из ответов один лучший итог на {lname} языке, "
                                 "без упоминания совета и моделей. Исправь ошибки.",
-                            base + "\n\nМатериалы:\n" + board, job)[0]
+                            base + "\n\nМатериалы:\n" + board, job, task=task)[0]
     job["done"] = True
 
 
@@ -373,7 +417,13 @@ class H(BaseHTTPRequestHandler):
 
     def authed(self):
         pw = os.environ.get("ACCESS_PASSWORD")
-        return not pw or self.headers.get("X-Pass") == pw
+        return not pw or hmac.compare_digest(self.headers.get("X-Pass") or "", pw)
+
+    def admin_authed(self):
+        apw = os.environ.get("ADMIN_PASSWORD")
+        if not apw:
+            return False
+        return hmac.compare_digest(self.headers.get("X-Admin-Pass") or "", apw)
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
@@ -391,6 +441,37 @@ class H(BaseHTTPRequestHandler):
             return self.send(SW, ctype="application/javascript")
         if u.path in ("/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"):
             return self.send(icon_png({"/icon-192.png": 192, "/icon-512.png": 512}.get(u.path, 180)), ctype="image/png")
+        if u.path.startswith("/api/admin/"):
+            if not self.admin_authed():
+                return self.send({"error": "admin_auth"}, 401)
+            if u.path == "/api/admin/state":
+                now = time.time()
+                ms = []
+                for m in load():
+                    rem = max(0, int(DEAD_FOR - (now - DEAD.get(m["name"], 0))))
+                    ms.append({
+                        "name": m["name"],
+                        "provider": m.get("provider"),
+                        "kind": m.get("kind", "text"),
+                        "key": has_key(m),
+                        "dead_sec": rem,
+                    })
+                with ADMIN_LOCK:
+                    active_jobs = sum(1 for j in JOBS.values() if not j.get("done"))
+                    return self.send({
+                        "stats": {
+                            "asks": STATS["asks"],
+                            "errors": STATS["errors"],
+                            "reports": len(REPORTS),
+                            "active_jobs": active_jobs,
+                            "dead_models": sum(1 for x in ms if x["dead_sec"] > 0),
+                        },
+                        "models": ms,
+                        "reports": list(reversed(REPORTS[-60:])),
+                        "errors": list(reversed(ERRORS[-60:])),
+                    })
+            self.send("not found", 404, "text/plain")
+            return
         if not self.authed():
             return self.send({"error": "auth"}, 401)
         if u.path == "/api/models":
@@ -403,10 +484,32 @@ class H(BaseHTTPRequestHandler):
         self.send("not found", 404, "text/plain")
 
     def do_POST(self):
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith("/api/admin/"):
+            if not self.admin_authed():
+                return self.send({"error": "admin_auth"}, 401)
+            if self.path == "/api/admin/reset-dead":
+                DEAD.clear()
+                return self.send({"ok": True})
+            if self.path == "/api/admin/clear-reports":
+                with ADMIN_LOCK:
+                    REPORTS.clear()
+                return self.send({"ok": True})
+            if self.path == "/api/admin/clear-errors":
+                with ADMIN_LOCK:
+                    ERRORS.clear()
+                return self.send({"ok": True})
+            self.send("not found", 404, "text/plain")
+            return
         if not self.authed():
             return self.send({"error": "auth"}, 401)
-        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/report":
+            ip = self.headers.get("X-Forwarded-For") or (self.client_address[0] if self.client_address else "")
+            item = add_report(d, ip=ip)
+            return self.send({"ok": True, "id": item["id"]})
         if self.path == "/api/ask":
+            with ADMIN_LOCK:
+                STATS["asks"] += 1
             jid = uuid.uuid4().hex
             JOBS[jid] = job = {"events": [], "done": False, "stop": False}
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
@@ -452,7 +555,7 @@ def icon_png(n):
     return _PNG[n]
 
 
-SW = r"""const C='syntrating-v4';
+SW = r"""const C='syntrating-v6';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/','/icon.svg','/manifest.json'])));self.skipWaiting()});
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.pathname.startsWith('/api/'))return;
@@ -472,8 +575,10 @@ PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;margin:0}
 body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:15.5px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-button,select{font:inherit;color:inherit}
+button,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
+.ico{width:18px;height:18px;display:block;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.ico-sm{width:15px;height:15px}
 .drawer{width:300px;flex-shrink:0;background:var(--pn);border-right:1px solid var(--ln);display:flex;flex-direction:column;padding:16px;gap:14px;overflow-y:auto;padding-top:max(16px,env(safe-area-inset-top))}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:-.01em}
 .brand i{width:28px;height:28px;border-radius:9px;background:conic-gradient(from 200deg,#3b4cca,#18a0a0,#c14fd0,#3b4cca)}
@@ -488,11 +593,12 @@ button{cursor:pointer}
 .btn{padding:10px 12px;border:1px solid var(--ln);border-radius:11px;background:var(--pn2);font-weight:500;transition:.15s;display:inline-flex;align-items:center;justify-content:center;gap:8px}
 .btn:hover{border-color:var(--ac)}
 .btn.pri{background:var(--ac);border-color:var(--ac);color:#fff}
+.btn.sm{padding:6px 10px;font-size:12.5px;border-radius:9px}
 .drawer-foot{margin-top:auto;padding-top:8px;border-top:1px solid var(--ln);display:flex;flex-direction:column;gap:8px}
 main{flex:1;display:flex;flex-direction:column;min-width:0}
 header{display:none;align-items:center;gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--pn);border-bottom:1px solid var(--ln)}
 header b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px}
-header button{background:none;border:0;font-size:21px;padding:4px 9px;border-radius:8px}
+header button{background:none;border:0;padding:5px 7px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center}
 #log{flex:1;overflow-y:auto;padding:22px 14px;-webkit-overflow-scrolling:touch}
 .col{max-width:780px;margin:0 auto}
 .u{background:var(--ac);color:#fff;padding:11px 15px;border-radius:18px 18px 5px 18px;margin:18px 0 12px auto;width:fit-content;max-width:86%;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:var(--sh)}
@@ -505,8 +611,9 @@ header button{background:none;border:0;font-size:21px;padding:4px 9px;border-rad
 .a pre{white-space:pre;overflow-x:auto;background:var(--pn2);border:1px solid var(--ln);border-radius:10px;padding:10px;font-size:13.5px}
 .a code{background:var(--as);padding:1px 5px;border-radius:5px;font-size:.9em}.a pre code{background:none;padding:0}
 .a h4{margin:10px 0 4px;font-size:15.5px}.a ul{margin:4px 0;padding-left:22px}
-.tools{display:flex;gap:12px;margin:4px 2px 10px}.tools button{background:none;border:0;color:var(--mu);font-size:12.5px;padding:2px 0}
+.tools{display:flex;gap:14px;margin:4px 2px 10px}.tools button{background:none;border:0;color:var(--mu);font-size:12.5px;padding:2px 0;display:inline-flex;align-items:center;gap:4px}
 .tools button:hover{color:var(--ac)}
+.tools button.rep:hover{color:var(--er)}
 .room{border:1px solid var(--ln);background:var(--pn);border-radius:14px;overflow:hidden;margin-bottom:8px;box-shadow:var(--sh)}
 .rh{display:flex;align-items:center;gap:10px;width:100%;padding:11px 13px;background:none;border:0;text-align:left}
 .rh .t{flex:1;font-size:14px;color:var(--mu)}
@@ -518,26 +625,42 @@ header button{background:none;border:0;font-size:21px;padding:4px 9px;border-rad
 .composer{padding:10px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--ln)}
 .cw{max-width:780px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:8px}
 .bar{display:flex;gap:7px;align-items:flex-end}
-.ibtn{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:var(--pn);color:var(--tx);font-size:17px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
+.ibtn{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:var(--pn);color:var(--tx);display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
 .ibtn:hover{border-color:var(--ac)}
 .ibtn.on{background:var(--ok);border-color:var(--ok);color:#fff}
 .ibtn.rec{background:var(--er);border-color:var(--er);color:#fff}
 textarea{flex:1;resize:none;max-height:40vh;padding:11px 15px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none;box-shadow:var(--sh)}
 textarea:focus{border-color:var(--ac)}
-#b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:19px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
-#b.stop{background:var(--er);font-size:15px}
+#b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:var(--sh);transition:.15s}
+#b.stop{background:var(--er);font-size:14px}
 #b:disabled{opacity:.45}
 .live-strip{display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;border-radius:12px;background:var(--as);border:1px solid var(--ac);font-size:13px}
 .live-strip.on{display:flex}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px;margin:10px 0}.grid figure{margin:0;background:var(--pn);border:1px solid var(--ln);border-radius:12px;padding:6px}.grid img{width:100%;border-radius:8px;display:block;background:var(--pn2);min-height:90px}.grid figcaption{font-size:12px;color:var(--mu);margin-top:4px}.scrim{display:none}
 .modal{display:none;position:fixed;inset:0;background:#0008;z-index:50;align-items:center;justify-content:center;padding:16px}
 .modal.open{display:flex}
-.modal-card{width:min(440px,100%);background:var(--pn);border:1px solid var(--ln);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:14px;box-shadow:var(--sh)}
+.modal-card{width:min(440px,100%);max-height:88dvh;overflow-y:auto;background:var(--pn);border:1px solid var(--ln);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:14px;box-shadow:var(--sh)}
+.modal-card.wide{width:min(720px,100%)}
 .modal-head{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:17px}
 .modal-head button{background:none;border:0;font-size:20px;color:var(--mu);padding:2px 6px}
 .field{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--mu)}
-select{width:100%;padding:9px 10px;border:1px solid var(--ln);border-radius:10px;background:var(--pn2);color:var(--tx);font-size:14px;outline:none}
-select:focus{border-color:var(--ac)}
+select,.mtxt{width:100%;padding:9px 10px;border:1px solid var(--ln);border-radius:10px;background:var(--pn2);color:var(--tx);font-size:14px;outline:none}
+select:focus,.mtxt:focus{border-color:var(--ac)}
+.mtxt{min-height:76px;resize:vertical}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px}
+.stat{border:1px solid var(--ln);background:var(--pn2);border-radius:11px;padding:10px}
+.stat b{display:block;font-size:19px}
+.stat span{font-size:12px;color:var(--mu)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{padding:7px 11px;border-radius:9px;border:1px solid var(--ln);background:var(--pn2);font-size:13px}
+.tab.on{background:var(--ac);border-color:var(--ac);color:#fff}
+.adm-list{display:flex;flex-direction:column;gap:8px;max-height:46vh;overflow-y:auto}
+.adm-item{border:1px solid var(--ln);background:var(--pn2);border-radius:11px;padding:10px 12px;font-size:13px;display:flex;flex-direction:column;gap:4px}
+.adm-meta{display:flex;justify-content:space-between;gap:8px;color:var(--mu);font-size:12px}
+.tag{display:inline-block;padding:2px 7px;border-radius:6px;font-size:11.5px;font-weight:600}
+.tag.ok{background:#169c6822;color:var(--ok)}
+.tag.err{background:#d1394a22;color:var(--er)}
+.tag.off{background:#64708722;color:var(--mu)}
 @media(max-width:820px){
  header{display:flex}
  .drawer{position:fixed;inset:0 auto 0 0;width:min(88vw,320px);transform:translateX(-102%);transition:transform .22s;z-index:30}
@@ -555,11 +678,22 @@ select:focus{border-color:var(--ac)}
   <div id="cl" class="chat-list" style="margin-top:8px"></div>
  </div>
  <div class="drawer-foot">
-  <button class="btn" type="button" onclick="openSettings()">⚙ <span data-i18n="settings">Настройки</span></button>
+  <button class="btn" type="button" onclick="openSettings()">
+   <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+   <span data-i18n="settings">Настройки</span>
+  </button>
  </div>
 </aside>
 <main>
- <header><button type="button" onclick="document.body.classList.add('open')" aria-label="Меню">☰</button><b id="hdrTitle">Syntrating</b><button type="button" onclick="newChat()" aria-label="Новый чат">＋</button></header>
+ <header>
+  <button type="button" onclick="document.body.classList.add('open')" aria-label="Меню">
+   <svg class="ico" viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+  </button>
+  <b id="hdrTitle">Syntrating</b>
+  <button type="button" onclick="newChat()" aria-label="Новый чат">
+   <svg class="ico" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+  </button>
+ </header>
  <div id="log"><div class="col" id="col"></div></div>
  <form id="f" class="composer"><div class="cw">
   <div id="liveStrip" class="live-strip">
@@ -569,9 +703,15 @@ select:focus{border-color:var(--ac)}
   <div id="attDraft" class="att-list" style="margin-top:0"></div>
   <input id="fileInp" type="file" multiple accept="image/*,video/*,audio/*,.txt,.md,.py,.js,.html,.css,.json,.csv,.xml,.yaml,.yml,.log,.ts,.tsx,.jsx,.c,.cpp,.h,.java,.go,.rs,.sh" style="display:none">
   <div class="bar">
-   <button id="attBtn" class="ibtn" type="button" title="Прикрепить файл, фото или видео" aria-label="Прикрепить">📎</button>
-   <button id="micBtn" class="ibtn" type="button" title="Голосовой ввод" aria-label="Голосовой ввод">🎤</button>
-   <button id="liveBtn" class="ibtn" type="button" title="Live чат" aria-label="Live чат">🎙️</button>
+   <button id="attBtn" class="ibtn" type="button" title="Прикрепить файл, фото или видео" aria-label="Прикрепить">
+    <svg class="ico" viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+   </button>
+   <button id="micBtn" class="ibtn" type="button" title="Голосовой ввод" aria-label="Голосовой ввод">
+    <svg class="ico" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+   </button>
+   <button id="liveBtn" class="ibtn" type="button" title="Live чат" aria-label="Live чат">
+    <svg class="ico" viewBox="0 0 24 24"><line x1="5" y1="9" x2="5" y2="15"/><line x1="9" y1="5" x2="9" y2="19"/><line x1="13" y1="7" x2="13" y2="17"/><line x1="17" y1="4" x2="17" y2="20"/><line x1="21" y1="9" x2="21" y2="15"/></svg>
+   </button>
    <textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>
    <button id="b" type="submit" aria-label="Отправить">↑</button>
   </div>
@@ -606,18 +746,73 @@ select:focus{border-color:var(--ac)}
     <option value="3">3</option>
    </select>
   </label>
+  <button class="btn" type="button" onclick="openAdmin()">
+   <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+   <span data-i18n="adminPanel">Админ-панель</span>
+  </button>
   <button class="btn pri" type="button" onclick="closeSettings()" data-i18n="done">Готово</button>
+ </div>
+</div>
+<div id="reportModal" class="modal" onclick="if(event.target===this)closeReport()">
+ <div class="modal-card">
+  <div class="modal-head">
+   <span data-i18n="reportTitle">Жалоба на ответ</span>
+   <button type="button" onclick="closeReport()" aria-label="Закрыть">×</button>
+  </div>
+  <label class="field"><span data-i18n="reportReason">Причина</span>
+   <select id="repReason">
+    <option value="wrong" data-i18n="rWrong">Неверный или неточный ответ</option>
+    <option value="error" data-i18n="rError">Ошибка или обрыв генерации</option>
+    <option value="lang" data-i18n="rLang">Не тот язык или формат</option>
+    <option value="other" data-i18n="rOther">Другое</option>
+   </select>
+  </label>
+  <label class="field"><span data-i18n="reportComment">Комментарий (необязательно)</span>
+   <textarea id="repComment" class="mtxt" placeholder="Опишите, что пошло не так…"></textarea>
+  </label>
+  <button class="btn pri" type="button" onclick="submitReport()" data-i18n="sendReport">Отправить жалобу</button>
+ </div>
+</div>
+<div id="adminModal" class="modal" onclick="if(event.target===this)closeAdmin()">
+ <div class="modal-card wide">
+  <div class="modal-head">
+   <span>Админ-панель</span>
+   <div style="display:flex;gap:6px;align-items:center">
+    <button class="btn sm" type="button" onclick="refreshAdmin()">Обновить</button>
+    <button class="btn sm" type="button" onclick="logoutAdmin()">Выйти</button>
+    <button type="button" onclick="closeAdmin()" aria-label="Закрыть">×</button>
+   </div>
+  </div>
+  <div id="admStats" class="stats"></div>
+  <div class="tabs">
+   <button class="tab on" data-atab="reports" type="button">Жалобы</button>
+   <button class="tab" data-atab="errors" type="button">Ошибки</button>
+   <button class="tab" data-atab="models" type="button">Модели и лимиты</button>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+   <button class="btn sm" type="button" onclick="adminAct('/api/admin/clear-reports')">Очистить жалобы</button>
+   <button class="btn sm" type="button" onclick="adminAct('/api/admin/clear-errors')">Очистить ошибки</button>
+   <button class="btn sm" type="button" onclick="adminAct('/api/admin/reset-dead')">Сбросить лимиты (DEAD)</button>
+  </div>
+  <div id="admBody" class="adm-list"></div>
  </div>
 </div>
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const ICONS={
+ image:'<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="15" cy="9" r="1.5"/><path d="M3 16l5-5 4 4 3-2 6 5"/></svg>',
+ video:'<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="2.5" y="5" width="14" height="14" rx="2.5"/><polygon points="16.5 9.5 21.5 7 21.5 17 16.5 14.5"/></svg>',
+ audio:'<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>',
+ file:'<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="14 3 14 9 20 9"/></svg>'
+};
+const attIcon=kind=>ICONS[kind]||ICONS.file;
 const I18N={
- ru:{newChat:'Новый чат',savedChats:'Сохранённые чаты',clearAll:'Очистить',settings:'Настройки',lang:'Язык ответа и интерфейса',mode:'Режим работы',mAuto:'Авто (быстро / совет / арт)',mCouncil:'Всегда совет ИИ',mFast:'Только быстрый ответ',rounds:'Раундов обсуждения',done:'Готово',ph:'Опишите задачу…',emptyH:'Задайте задачу',emptyP:'Получите готовый ответ на вашу задачу.',copy:'Копировать',copied:'Скопировано',stopped:'Генерация остановлена.',thinking:'Думаю…',drawing:'Рисую…',liveOn:'Live чат: говорите, ответ озвучится',liveStop:'Выйти',voiceErr:'Голосовой ввод не поддерживается в этом браузере.'},
- en:{newChat:'New chat',savedChats:'Saved chats',clearAll:'Clear',settings:'Settings',lang:'Language',mode:'Mode',mAuto:'Auto (fast / council / art)',mCouncil:'Always AI council',mFast:'Fast reply only',rounds:'Discussion rounds',done:'Done',ph:'Describe your task…',emptyH:'Start a task',emptyP:'Get a clear final answer for your task.',copy:'Copy',copied:'Copied',stopped:'Generation stopped.',thinking:'Thinking…',drawing:'Drawing…',liveOn:'Live chat: speak, replies are spoken aloud',liveStop:'Exit',voiceErr:'Voice input is not supported in this browser.'},
- hy:{newChat:'Նոր զրույց',savedChats:'Պահպանված զրույցներ',clearAll:'Մաքրել',settings:'Կարգավորումներ',lang:'Լեզու',mode:'Աշխատանքի ռեժիմ',mAuto:'Ավտո (արագ / խորհուրդ / նկար)',mCouncil:'Միշտ AI խորհուրդ',mFast:'Միայն արագ պատասխան',rounds:'Քննարկման փուլեր',done:'Պատրաստ է',ph:'Նկարագրեք առաջադրանքը…',emptyH:'Տվեք առաջադրանք',emptyP:'Ստացեք պատրաստի պատասխան ձեր առաջադրանքին։',copy:'Պատճենել',copied:'Պատճենվեց',stopped:'Գեներացումը կանգնեցվեց։',thinking:'Մտածում եմ…',drawing:'Նկարում եմ…',liveOn:'Live զրույց. խոսեք, պատասխանը կհնչեցվի',liveStop:'Դուրս գալ',voiceErr:'Ձայնային մուտքը չի աջակցվում այս բրաուզերում։'},
- de:{newChat:'Neuer Chat',savedChats:'Gespeicherte Chats',clearAll:'Leeren',settings:'Einstellungen',lang:'Sprache',mode:'Modus',mAuto:'Auto (schnell / Rat / Bild)',mCouncil:'Immer KI-Rat',mFast:'Nur schnelle Antwort',rounds:'Diskussionsrunden',done:'Fertig',ph:'Aufgabe beschreiben…',emptyH:'Aufgabe stellen',emptyP:'Erhalte direkt eine fundierte Antwort.',copy:'Kopieren',copied:'Kopiert',stopped:'Generierung gestoppt.',thinking:'Denke nach…',drawing:'Zeichne…',liveOn:'Live-Chat: sprich, Antworten werden vorgelesen',liveStop:'Beenden',voiceErr:'Spracheingabe wird in diesem Browser nicht unterstützt.'},
- es:{newChat:'Nuevo chat',savedChats:'Chats guardados',clearAll:'Borrar',settings:'Ajustes',lang:'Idioma',mode:'Modo',mAuto:'Auto (rápido / consejo / arte)',mCouncil:'Siempre consejo IA',mFast:'Solo respuesta rápida',rounds:'Rondas de debate',done:'Listo',ph:'Describe la tarea…',emptyH:'Haz una pregunta',emptyP:'Obtén una respuesta clara para tu tarea.',copy:'Copiar',copied:'Copiado',stopped:'Generación detenida.',thinking:'Pensando…',drawing:'Dibujando…',liveOn:'Chat en vivo: habla, se leerán las respuestas',liveStop:'Salir',voiceErr:'La entrada por voz no es compatible con este navegador.'}
+ ru:{newChat:'Новый чат',savedChats:'Сохранённые чаты',clearAll:'Очистить',settings:'Настройки',adminPanel:'Админ-панель',lang:'Язык ответа и интерфейса',mode:'Режим работы',mAuto:'Авто (быстро / совет / арт)',mCouncil:'Всегда совет ИИ',mFast:'Только быстрый ответ',rounds:'Раундов обсуждения',done:'Готово',ph:'Опишите задачу…',emptyH:'Задайте задачу',emptyP:'Получите готовый ответ на вашу задачу.',copy:'Копировать',copied:'Скопировано',report:'Пожаловаться',reported:'Жалоба отправлена',reportTitle:'Жалоба на ответ',reportReason:'Причина',rWrong:'Неверный или неточный ответ',rError:'Ошибка или обрыв генерации',rLang:'Не тот язык или формат',rOther:'Другое',reportComment:'Комментарий (необязательно)',sendReport:'Отправить жалобу',stopped:'Генерация остановлена.',thinking:'Думаю…',drawing:'Рисую…',liveOn:'Live чат: говорите, ответ озвучится',liveStop:'Выйти',voiceErr:'Голосовой ввод не поддерживается в этом браузере.'},
+ en:{newChat:'New chat',savedChats:'Saved chats',clearAll:'Clear',settings:'Settings',adminPanel:'Admin panel',lang:'Language',mode:'Mode',mAuto:'Auto (fast / council / art)',mCouncil:'Always AI council',mFast:'Fast reply only',rounds:'Discussion rounds',done:'Done',ph:'Describe your task…',emptyH:'Start a task',emptyP:'Get a clear final answer for your task.',copy:'Copy',copied:'Copied',report:'Report',reported:'Report sent',reportTitle:'Report response',reportReason:'Reason',rWrong:'Incorrect or inaccurate answer',rError:'Error or cut-off response',rLang:'Wrong language or format',rOther:'Other',reportComment:'Comment (optional)',sendReport:'Send report',stopped:'Generation stopped.',thinking:'Thinking…',drawing:'Drawing…',liveOn:'Live chat: speak, replies are spoken aloud',liveStop:'Exit',voiceErr:'Voice input is not supported in this browser.'},
+ hy:{newChat:'Նոր զրույց',savedChats:'Պահպանված զրույցներ',clearAll:'Մաքրել',settings:'Կարգավորումներ',adminPanel:'Ադմին վահանակ',lang:'Լեզու',mode:'Աշխատանքի ռեժիմ',mAuto:'Ավտո (արագ / խորհուրդ / նկար)',mCouncil:'Միշտ AI խորհուրդ',mFast:'Միայն արագ պատասխան',rounds:'Քննարկման փուլեր',done:'Պատրաստ է',ph:'Նկարագրեք առաջադրանքը…',emptyH:'Տվեք առաջադրանք',emptyP:'Ստացեք պատրաստի պատասխան ձեր առաջադրանքին։',copy:'Պատճենել',copied:'Պատճենվեց',report:'Բողոքել',reported:'Բողոքն ուղարկվեց',reportTitle:'Բողոք պատասխանի վերաբերյալ',reportReason:'Պատճառ',rWrong:'Սխալ կամ ոչ ճշգրիտ պատասխան',rError:'Սխալ կամ ընդհատված պատասխան',rLang:'Այլ լեզու կամ ձևաչափ',rOther:'Այլ',reportComment:'Մեկնաբանություն (ըստ ցանկության)',sendReport:'Ուղարկել բողոքը',stopped:'Գեներացումը կանգնեցվեց։',thinking:'Մտածում եմ…',drawing:'Նկարում եմ…',liveOn:'Live զրույց. խոսեք, պատասխանը կհնչեցվի',liveStop:'Դուրս գալ',voiceErr:'Ձայնային մուտքը չի աջակցվում այս բրաուզերում։'},
+ de:{newChat:'Neuer Chat',savedChats:'Gespeicherte Chats',clearAll:'Leeren',settings:'Einstellungen',adminPanel:'Admin-Bereich',lang:'Sprache',mode:'Modus',mAuto:'Auto (schnell / Rat / Bild)',mCouncil:'Immer KI-Rat',mFast:'Nur schnelle Antwort',rounds:'Diskussionsrunden',done:'Fertig',ph:'Aufgabe beschreiben…',emptyH:'Aufgabe stellen',emptyP:'Erhalte direkt eine fundierte Antwort.',copy:'Kopieren',copied:'Kopiert',report:'Melden',reported:'Meldung gesendet',reportTitle:'Antwort melden',reportReason:'Grund',rWrong:'Falsche oder ungenaue Antwort',rError:'Fehler oder abgebrochene Antwort',rLang:'Falsche Sprache oder Format',rOther:'Sonstiges',reportComment:'Kommentar (optional)',sendReport:'Meldung senden',stopped:'Generierung gestoppt.',thinking:'Denke nach…',drawing:'Zeichne…',liveOn:'Live-Chat: sprich, Antworten werden vorgelesen',liveStop:'Beenden',voiceErr:'Spracheingabe wird in diesem Browser nicht unterstützt.'},
+ es:{newChat:'Nuevo chat',savedChats:'Chats guardados',clearAll:'Borrar',settings:'Ajustes',adminPanel:'Panel de admin',lang:'Idioma',mode:'Modo',mAuto:'Auto (rápido / consejo / arte)',mCouncil:'Siempre consejo IA',mFast:'Solo respuesta rápida',rounds:'Rondas de debate',done:'Listo',ph:'Describe la tarea…',emptyH:'Haz una pregunta',emptyP:'Obtén una respuesta clara para tu tarea.',copy:'Copiar',copied:'Copiado',report:'Reportar',reported:'Reporte enviado',reportTitle:'Reportar respuesta',reportReason:'Motivo',rWrong:'Respuesta incorrecta o imprecisa',rError:'Error o respuesta incompleta',rLang:'Idioma o formato incorrecto',rOther:'Otro',reportComment:'Comentario (opcional)',sendReport:'Enviar reporte',stopped:'Generación detenida.',thinking:'Pensando…',drawing:'Dibujando…',liveOn:'Chat en vivo: habla, se leerán las respuestas',liveStop:'Salir',voiceErr:'La entrada por voz no es compatible con este navegador.'}
 };
 const LANG_LOCALE={ru:'ru-RU',en:'en-US',hy:'hy-AM',de:'de-DE',es:'es-ES'};
 function md(s){s=esc(s);const k=[];
@@ -627,7 +822,7 @@ function md(s){s=esc(s);const k=[];
  s=s.replace(/(<li>[^\n]*?<\/li>)+/g,m=>'<ul>'+m+'</ul>');
  return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>'<pre><code>'+k[i]+'</code></pre>')}
 
-let busy=false,activeJob=null,pass=localStorage.pass||'',draftAtts=[];
+let busy=false,activeJob=null,pass=localStorage.pass||'',adminPass=sessionStorage.adminPass||'',draftAtts=[],reportIdx=null,adminData=null,adminTab='reports';
 let cfg=Object.assign({lang:'ru',mode:'auto',rd:1},JSON.parse(localStorage.cfg||'{}'));
 function makeSession(title){return {id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),title:title||'Новый чат',messages:[]}}
 let sessions=JSON.parse(localStorage.sessions||'null');
@@ -654,6 +849,7 @@ function applyLang(){
  document.documentElement.lang=cfg.lang||'ru';
  document.querySelectorAll('[data-i18n]').forEach(el=>{el.textContent=tStr(el.dataset.i18n)});
  $('#t').placeholder=tStr('ph');
+ $('#repComment').placeholder=tStr('reportComment');
  if(liveMode)$('#liveStatus').textContent=tStr('liveOn');
  syncSendBtn();
  renderChats();
@@ -666,10 +862,96 @@ function syncSendBtn(){
 }
 function openSettings(){document.body.classList.remove('open');$('#settingsModal').classList.add('open')}
 function closeSettings(){$('#settingsModal').classList.remove('open')}
+function openReport(i){reportIdx=i;$('#repReason').value='wrong';$('#repComment').value='';$('#reportModal').classList.add('open')}
+function closeReport(){reportIdx=null;$('#reportModal').classList.remove('open')}
+async function submitReport(){
+ if(reportIdx===null)return;
+ const ans=chat[reportIdx];
+ let prevUser='';
+ for(let k=reportIdx-1;k>=0;k--){if(chat[k].role==='user'){prevUser=chat[k].text||'';break}}
+ try{
+  await api('/api/report',{
+   reason:$('#repReason').value,
+   comment:$('#repComment').value.trim(),
+   prompt:prevUser,
+   reply:ans&&ans.text?ans.text:'',
+   lang:cfg.lang||'ru',
+   mode:cfg.mode||'auto'
+  });
+  ans.reported=true;save();closeReport();render();
+ }catch(e){}
+}
 async function api(p,body,retry=1){
  const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Pass':pass},body:body?JSON.stringify(body):undefined});
  if(r.status===401&&retry){const x=prompt('Пароль доступа (он напечатан в консоли сервера)');if(x===null)throw 0;pass=x;localStorage.pass=x;return api(p,body,0)}
  return r.json()}
+async function adminApi(p,body,askPass=true){
+ const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Admin-Pass':adminPass},body:body?JSON.stringify(body):undefined});
+ if(r.status===401){
+  if(!askPass)return null;
+  const x=prompt('Введите пароль администратора (ADMIN_PASSWORD)');
+  if(!x)return null;
+  adminPass=x;sessionStorage.adminPass=x;
+  return adminApi(p,body,false);
+ }
+ return r.json();
+}
+async function openAdmin(){
+ closeSettings();
+ const d=await adminApi('/api/admin/state');
+ if(!d||d.error)return;
+ adminData=d;
+ $('#adminModal').classList.add('open');
+ renderAdmin();
+}
+function closeAdmin(){$('#adminModal').classList.remove('open')}
+function logoutAdmin(){adminPass='';sessionStorage.removeItem('adminPass');adminData=null;closeAdmin()}
+async function refreshAdmin(){const d=await adminApi('/api/admin/state',null,false);if(d&&!d.error){adminData=d;renderAdmin()}}
+async function adminAct(p){const d=await adminApi(p,{},false);if(d&&d.ok)refreshAdmin()}
+function renderAdmin(){
+ if(!adminData)return;
+ const st=adminData.stats||{};
+ $('#admStats').innerHTML=`
+  <div class="stat"><b>${st.asks??0}</b><span>Запросов</span></div>
+  <div class="stat"><b>${st.reports??0}</b><span>Жалоб</span></div>
+  <div class="stat"><b>${st.errors??0}</b><span>Ошибок</span></div>
+  <div class="stat"><b>${st.dead_models??0}</b><span>В лимите (DEAD)</span></div>
+  <div class="stat"><b>${st.active_jobs??0}</b><span>Активных задач</span></div>`;
+ const box=$('#admBody');
+ if(adminTab==='reports'){
+  const list=adminData.reports||[];
+  box.innerHTML=list.length?list.map(r=>`
+   <div class="adm-item">
+    <div class="adm-meta"><span><span class="tag err">${esc(r.reason)}</span> · ${esc(r.lang)}/${esc(r.mode)}</span><span>${esc(r.ts)}</span></div>
+    ${r.comment?`<div><b>Комментарий:</b> ${esc(r.comment)}</div>`:''}
+    ${r.prompt?`<div style="color:var(--mu)"><b>Запрос:</b> ${esc(r.prompt)}</div>`:''}
+    ${r.reply?`<div style="color:var(--mu)"><b>Ответ:</b> ${esc(r.reply.slice(0,260))}</div>`:''}
+   </div>`).join(''):'<div class="adm-item">Жалоб пока нет.</div>';
+ }else if(adminTab==='errors'){
+  const list=adminData.errors||[];
+  box.innerHTML=list.length?list.map(e=>`
+   <div class="adm-item">
+    <div class="adm-meta"><span><span class="tag err">${esc(e.source)}</span> ${e.model?`<b>${esc(e.model)}</b>`:''}</span><span>${esc(e.ts)}</span></div>
+    <div>${esc(e.detail)}</div>
+    ${e.task?`<div style="color:var(--mu)"><b>Задача:</b> ${esc(e.task)}</div>`:''}
+   </div>`).join(''):'<div class="adm-item">Ошибок пока нет.</div>';
+ }else{
+  const list=adminData.models||[];
+  box.innerHTML=list.map(m=>`
+   <div class="adm-item">
+    <div class="adm-meta">
+     <span><b>${esc(m.name)}</b> <span class="tag off">${esc(m.provider)}</span></span>
+     <span>${m.key?'<span class="tag ok">KEY</span>':'<span class="tag off">NO KEY</span>'} ${m.dead_sec>0?`<span class="tag err">DEAD ${m.dead_sec}s</span>`:''}</span>
+    </div>
+   </div>`).join('');
+ }
+}
+document.querySelectorAll('[data-atab]').forEach(btn=>{
+ btn.onclick=()=>{
+  document.querySelectorAll('[data-atab]').forEach(x=>x.classList.remove('on'));
+  btn.classList.add('on');adminTab=btn.dataset.atab;renderAdmin();
+ };
+});
 function renderChats(){
  $('#cl').innerHTML=sessions.map(s=>`<div class="citem ${s.id===curId?'on':''}" data-sid="${s.id}"><span class="ctitle">${esc(s.title)}</span><button type="button" class="cdel" data-del="${s.id}" title="Удалить">×</button></div>`).join('');
  const active=curSession();
@@ -707,7 +989,7 @@ async function stopGen(){
  if(last&&last.role==='assistant'&&!last.done){last.done=true;last.open=false;if(!last.text)last.text=tStr('stopped');save();render()}
 }
 function renderAttDraft(){
- $('#attDraft').innerHTML=draftAtts.map((a,idx)=>`<span class="att-chip">${a.kind==='image'?'🖼':a.kind==='video'?'🎬':a.kind==='audio'?'🎵':'📄'} ${esc(a.name)}<button type="button" data-rmatt="${idx}" aria-label="Удалить">×</button></span>`).join('');
+ $('#attDraft').innerHTML=draftAtts.map((a,idx)=>`<span class="att-chip">${attIcon(a.kind)} ${esc(a.name)}<button type="button" data-rmatt="${idx}" aria-label="Удалить">×</button></span>`).join('');
 }
 $('#attDraft').onclick=e=>{const b=e.target.closest('[data-rmatt]');if(!b)return;draftAtts.splice(Number(b.dataset.rmatt),1);renderAttDraft()};
 $('#attBtn').onclick=()=>$('#fileInp').click();
@@ -781,7 +1063,7 @@ function render(keep){
  ${['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле акварели'].map(x=>`<button type="button" class="ex" data-ex="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
  chat.forEach((m,i)=>{
   if(m.role=='user'){
-   const atts=(m.attachments||[]).map(a=>`<span class="att-chip">${a.kind==='image'?'🖼':a.kind==='video'?'🎬':a.kind==='audio'?'🎵':'📄'} ${esc(a.name)}</span>`).join('');
+   const atts=(m.attachments||[]).map(a=>`<span class="att-chip">${attIcon(a.kind)} ${esc(a.name)}</span>`).join('');
    h+=`<div class="u">${esc(m.text)}${atts?`<div class="att-list">${atts}</div>`:''}</div>`;
    return;
   }
@@ -789,7 +1071,7 @@ function render(keep){
    h+=`<div class="room"><div class="rh"><span class="spin"></span><span class="t">${esc(m.mode=='image'?tStr('drawing'):tStr('thinking'))}</span></div></div>`;
   }
   if(m.images&&m.images.length)h+=`<div class="grid">${m.images.map(x=>x.url?`<figure><a href="${x.url.replace(/"/g,'%22')}" target="_blank"><img src="${x.url.replace(/"/g,'%22')}" loading="lazy"></a><figcaption>${esc(x.who)}</figcaption></figure>`:`<figure><figcaption>${esc(x.who)}: не получилось</figcaption></figure>`).join('')}</div>`;
-  if(m.done&&m.text)h+=`<div class="a">${md(m.text)}</div><div class="tools"><button type="button" data-c="${i}">${esc(tStr('copy'))}</button></div>`;
+  if(m.done&&m.text)h+=`<div class="a">${md(m.text)}</div><div class="tools"><button type="button" data-c="${i}">${esc(tStr('copy'))}</button><button type="button" class="rep" data-rep="${i}">${esc(m.reported?tStr('reported'):tStr('report'))}</button></div>`;
  });
  $('#col').innerHTML=h;if(near||keep)L.scrollTop=1e9}
 $('#cl').onclick=e=>{
@@ -798,7 +1080,8 @@ $('#cl').onclick=e=>{
 };
 $('#col').onclick=e=>{const t=e.target;let b;
  if(b=t.closest('[data-ex]')){$('#t').value=b.dataset.ex;$('#t').focus();return}
- if(b=t.closest('[data-c]')){navigator.clipboard&&navigator.clipboard.writeText(chat[b.dataset.c].text);b.textContent=tStr('copied');setTimeout(()=>b.textContent=tStr('copy'),1500)}};
+ if(b=t.closest('[data-c]')){navigator.clipboard&&navigator.clipboard.writeText(chat[b.dataset.c].text);b.textContent=tStr('copied');setTimeout(()=>b.textContent=tStr('copy'),1500);return}
+ if(b=t.closest('[data-rep]')){openReport(Number(b.dataset.rep))}};
 const T=$('#t');T.oninput=()=>{T.style.height='auto';T.style.height=Math.min(T.scrollHeight,window.innerHeight*.4)+'px'};
 T.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&matchMedia('(min-width:821px)').matches){e.preventDefault();$('#f').requestSubmit()}};
 $('#b').onclick=e=>{if(busy){e.preventDefault();stopGen()}};
