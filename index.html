@@ -9,18 +9,21 @@
     body {
       margin: 0;
       background: #ffffff;
-      color: #0f172a;
+      color: #111827;
       min-height: 100vh;
       display: flex;
       flex-direction: column;
     }
+    .hidden { display: none !important; }
+
     .topbar {
       position: sticky;
       top: 0;
+      z-index: 20;
       height: 56px;
       background: #ffffff;
       border-bottom: 1px solid #e5e7eb;
-      padding: 0 14px;
+      padding: 0 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -28,12 +31,19 @@
     .topbar-left {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 10px;
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      position: relative;
     }
     .icon-btn {
-      width: 36px;
-      height: 36px;
+      width: 38px;
+      height: 38px;
       border: none;
+      border-radius: 10px;
       background: transparent;
       color: #111827;
       font-size: 22px;
@@ -42,11 +52,103 @@
       align-items: center;
       justify-content: center;
     }
+    .icon-btn:hover { background: #f3f4f6; }
     .title {
       font-size: 18px;
       font-weight: 700;
       color: #111827;
     }
+
+    /* Главное меню по нажатию на ≡ */
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(17, 24, 39, 0.3);
+      z-index: 30;
+    }
+    .menu-panel {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: 260px;
+      max-width: 82vw;
+      background: #ffffff;
+      border-right: 1px solid #e5e7eb;
+      padding: 16px 12px;
+      z-index: 40;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .menu-heading {
+      margin: 0 0 10px;
+      font-size: 17px;
+      font-weight: 700;
+      padding: 0 6px;
+    }
+    .menu-item {
+      width: 100%;
+      text-align: left;
+      padding: 10px 12px;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      color: #111827;
+      font-size: 14px;
+      cursor: pointer;
+      margin-bottom: 4px;
+    }
+    .menu-item:hover { background: #f3f4f6; }
+    .menu-item.active {
+      background: #e0e7ff;
+      color: #1d4ed8;
+      font-weight: 600;
+    }
+    .menu-item.admin {
+      color: #b45309;
+      font-weight: 600;
+    }
+    .menu-meta {
+      font-size: 12px;
+      color: #6b7280;
+      border-top: 1px solid #e5e7eb;
+      padding-top: 10px;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+
+    /* Выпадающее меню на 3 точки ⋮ */
+    .dots-menu {
+      position: absolute;
+      top: 44px;
+      right: 4px;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+      padding: 6px;
+      min-width: 185px;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .dots-btn {
+      width: 100%;
+      text-align: left;
+      padding: 9px 12px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: #111827;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .dots-btn:hover { background: #f3f4f6; }
+
+    /* Чат */
     .chat-area {
       flex: 1;
       width: 100%;
@@ -94,6 +196,44 @@
       padding: 0;
       cursor: pointer;
     }
+
+    /* Другие разделы */
+    .box-card {
+      max-width: 680px;
+      width: 100%;
+      margin: 24px auto;
+      padding: 20px;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 16px;
+    }
+    .inp {
+      width: 100%;
+      padding: 11px 14px;
+      margin-top: 10px;
+      border-radius: 10px;
+      border: 1px solid #d1d5db;
+      background: #ffffff;
+      color: #111827;
+      font-size: 15px;
+    }
+    .btn {
+      margin-top: 12px;
+      padding: 10px 16px;
+      border: none;
+      border-radius: 10px;
+      background: #2f54eb;
+      color: #ffffff;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .btn.sec {
+      background: #f3f4f6;
+      color: #111827;
+      margin-left: 8px;
+    }
+
+    /* Нижняя строка ввода */
     .input-bar {
       position: fixed;
       left: 0;
@@ -137,15 +277,60 @@
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <button class="icon-btn" onclick="clearChat()" aria-label="Меню">≡</button>
+      <button class="icon-btn" onclick="openMenu(true)" aria-label="Меню">≡</button>
       <span class="title">Syntrating</span>
     </div>
-    <button class="icon-btn" onclick="clearChat()" aria-label="Новый чат">+</button>
+    <div class="topbar-right">
+      <button class="icon-btn" onclick="newChat()" aria-label="Новый чат">+</button>
+      <button class="icon-btn" onclick="toggleDots(event)" aria-label="Ещё">⋮</button>
+      <div id="dotsMenu" class="dots-menu hidden">
+        <button class="dots-btn" onclick="openSection('auth'); closeDots();">Вход / Google</button>
+        <button class="dots-btn" onclick="openAskName(); closeDots();">Изменить имя</button>
+        <button class="dots-btn" onclick="clearChat(); closeDots();">Очистить чат</button>
+      </div>
+    </div>
   </header>
 
-  <main id="chatArea" class="chat-area"></main>
+  <div id="backdrop" class="backdrop hidden" onclick="openMenu(false)"></div>
+  <aside id="menuPanel" class="menu-panel hidden">
+    <div>
+      <h3 class="menu-heading">Главное меню</h3>
+      <button class="menu-item active" data-sec="chat" onclick="openSection('chat')">Чат</button>
+      <button class="menu-item" data-sec="auth" onclick="openSection('auth')">Вход / Регистрация</button>
+      <button id="adminMenuBtn" class="menu-item admin hidden" data-sec="admin" onclick="openSection('admin')">Админ-панель</button>
+    </div>
+    <div id="menuMeta" class="menu-meta">
+      Статус: не выполнен<br />
+      Роль: guest
+    </div>
+  </aside>
 
-  <div class="input-bar">
+  <main id="sec-chat" class="chat-area"></main>
+
+  <section id="sec-auth" class="box-card hidden">
+    <h3 style="margin-top:0;">Вход / Регистрация</h3>
+    <input id="emailInput" class="inp" type="email" placeholder="Почта" />
+    <input id="passInput" class="inp" type="password" placeholder="Пароль" />
+    <div>
+      <button class="btn" onclick="loginEmail()">Войти / Регистрация</button>
+      <button class="btn sec" onclick="loginGoogle()">Google</button>
+    </div>
+  </section>
+
+  <section id="sec-name" class="box-card hidden">
+    <h3 style="margin-top:0;">Как вас зовут</h3>
+    <input id="nameInput" class="inp" type="text" />
+    <div>
+      <button class="btn" onclick="submitName()">Отправить</button>
+    </div>
+  </section>
+
+  <section id="sec-admin" class="box-card hidden">
+    <h3 style="margin-top:0;">Админ-панель</h3>
+    <p style="color:#4b5563; margin-bottom:0;">Доступ открыт для администратора.</p>
+  </section>
+
+  <div id="inputBar" class="input-bar">
     <div class="input-inner">
       <input
         id="msgInput"
@@ -159,12 +344,95 @@
   </div>
 
   <script>
+    let user = {
+      email: '',
+      method: '',
+      role: 'guest',
+      name: ''
+    };
+
+    function closeDots() {
+      document.getElementById('dotsMenu').classList.add('hidden');
+    }
+
+    function toggleDots(e) {
+      e.stopPropagation();
+      document.getElementById('dotsMenu').classList.toggle('hidden');
+    }
+
+    document.addEventListener('click', () => closeDots());
+
+    function openMenu(show) {
+      document.getElementById('menuPanel').classList.toggle('hidden', !show);
+      document.getElementById('backdrop').classList.toggle('hidden', !show);
+    }
+
+    function updateMeta() {
+      const authText = user.email ? `${user.email} (${user.method})` : (user.method || 'не выполнен');
+      const nameText = user.name ? `<br />Имя: ${user.name}` : '';
+      document.getElementById('menuMeta').innerHTML = `Статус: ${authText}${nameText}<br />Роль: ${user.role}`;
+      document.getElementById('adminMenuBtn').classList.toggle('hidden', user.role !== 'admin');
+    }
+
+    function openSection(name) {
+      if (name === 'admin' && user.role !== 'admin') return;
+      ['chat', 'auth', 'name', 'admin'].forEach(s => {
+        document.getElementById('sec-' + s).classList.toggle('hidden', s !== name);
+      });
+      document.getElementById('inputBar').classList.toggle('hidden', name !== 'chat');
+      document.querySelectorAll('.menu-item').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.sec === name);
+      });
+      openMenu(false);
+    }
+
+    function openAskName() {
+      openSection('name');
+      const inp = document.getElementById('nameInput');
+      inp.value = '';
+      inp.focus();
+    }
+
+    function loginEmail() {
+      const email = document.getElementById('emailInput').value.trim().toLowerCase();
+      if (!email) return;
+      user.email = email;
+      user.method = 'email-login';
+      user.role = email === 'admin@test.ru' ? 'admin' : 'user';
+      updateMeta();
+      openAskName();
+    }
+
+    function loginGoogle() {
+      user.email = '';
+      user.method = 'google';
+      user.role = 'user';
+      updateMeta();
+      openAskName();
+    }
+
+    function submitName() {
+      const name = document.getElementById('nameInput').value.trim();
+      if (!name) return;
+      user.name = name;
+      updateMeta();
+      newChat();
+    }
+
     function clearChat() {
-      document.getElementById('chatArea').innerHTML = '';
+      document.getElementById('sec-chat').innerHTML = '';
+    }
+
+    function newChat() {
+      clearChat();
+      if (user.name) {
+        addAiMessage(`Приветствую, ${user.name}! Начнём?`);
+      }
+      openSection('chat');
     }
 
     function addUserMessage(text) {
-      const area = document.getElementById('chatArea');
+      const area = document.getElementById('sec-chat');
       const row = document.createElement('div');
       row.className = 'user-row';
       const bubble = document.createElement('div');
@@ -176,7 +444,7 @@
     }
 
     function addAiMessage(text) {
-      const area = document.getElementById('chatArea');
+      const area = document.getElementById('sec-chat');
       const row = document.createElement('div');
       row.className = 'ai-row';
 
@@ -208,7 +476,10 @@
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text })
+          body: JSON.stringify({
+            message: text,
+            user_name: user.name
+          })
         });
         const data = await res.json();
         addAiMessage(data.reply || '');
