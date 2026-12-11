@@ -201,17 +201,22 @@ def is_simple_question(text: str) -> bool:
     return False
 
 
-def generate_ai_reply(message: str, system_prompt: str = "") -> str:
-    """Генерирует ответ с учётом системного сообщения и правила краткости для простых вопросов."""
+def generate_ai_reply(message: str, system_prompt: str = "", user_name: str = "") -> str:
+    """Генерирует ответ с учётом имени пользователя, системного сообщения и краткости для простых вопросов."""
     clean_msg = (message or "").strip()
     clean_sys = (system_prompt or "").strip()
+    who = (user_name or "").strip()
+    prefix_name = f"{who}, " if who else ""
+
+    if not clean_msg and clean_sys:
+        return f"{prefix_name}системное сообщение принято: [{clean_sys}]."
 
     if "какой год" in clean_msg.lower() or "год сейчас" in clean_msg.lower():
-        return "Сейчас 2026 год."
+        return f"{prefix_name}сейчас 2026 год."
 
     if is_simple_question(clean_msg):
-        prefix = f"[{clean_sys}] " if clean_sys else ""
-        return f"{prefix}Короткий ответ на вопрос «{clean_msg}»: уточни детали, если нужно разобрать глубже."
+        sys_part = f"[{clean_sys}] " if clean_sys else ""
+        return f"{prefix_name}{sys_part}короткий ответ на вопрос «{clean_msg}»: уточни детали, если нужно разобрать глубже."
 
     sources = search_fresh_sources(clean_msg, max_results=2)
     source_note = ""
@@ -219,8 +224,8 @@ def generate_ai_reply(message: str, system_prompt: str = "") -> str:
         top = sources[0]
         source_note = f" Источник: {top.get('title') or top.get('url')}"
 
-    sys_part = f" (Системное: {clean_sys})" if clean_sys else ""
-    return f"Принято{sys_part}: {clean_msg}.{source_note}"
+    sys_part = f" [Системное: {clean_sys}]" if clean_sys else ""
+    return f"{prefix_name}принято{sys_part}: {clean_msg}.{source_note}"
 
 
 FALLBACK_HTML = """<!DOCTYPE html>
@@ -229,87 +234,10 @@ FALLBACK_HTML = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OmeniAi</title>
-  <style>
-    body { margin: 0; font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; }
-    .wrap { max-width: 900px; margin: 0 auto; padding: 20px; }
-    .nav { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-    .btn { padding: 8px 14px; border: none; border-radius: 8px; background: #2563eb; color: #fff; cursor: pointer; }
-    .btn.sec { background: #334155; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .hidden { display: none; }
-    textarea { width: 100%; height: 56px; resize: none; border-radius: 8px; padding: 8px; background: #0f172a; color: #fff; border: 1px solid #475569; }
-    input { width: 100%; padding: 8px; border-radius: 8px; background: #0f172a; color: #fff; border: 1px solid #475569; margin-top: 8px; }
-    .box { min-height: 180px; background: #0f172a; border-radius: 8px; padding: 12px; margin-bottom: 10px; white-space: pre-line; }
-  </style>
 </head>
-<body>
-<div class="wrap">
-  <h2>OmeniAi — Главное меню</h2>
-  <div class="nav">
-    <button class="btn sec" onclick="tab('home')">Главная</button>
-    <button class="btn sec" onclick="tab('chat')">Чат</button>
-    <button class="btn sec" onclick="tab('auth')">Вход / Регистрация</button>
-    <button id="admBtn" class="btn hidden" onclick="tab('admin')">Админ-панель</button>
-  </div>
-
-  <div id="p-home" class="card">Сервер запущен. Выбери раздел в меню выше.</div>
-
-  <div id="p-chat" class="card hidden">
-    <div id="chatBox" class="box"></div>
-    <textarea id="msg" rows="2" placeholder="Сообщение (до 2 строк)..."></textarea>
-    <input id="sys" type="text" placeholder="Системное сообщение (1 строка)..." />
-    <br /><br />
-    <button class="btn" onclick="sendChat()">Отправить</button>
-  </div>
-
-  <div id="p-auth" class="card hidden">
-    <input id="em" type="email" placeholder="Почта (admin@test.ru для теста админки)" />
-    <input id="pw" type="password" placeholder="Пароль" />
-    <br /><br />
-    <button class="btn" onclick="authEmail()">Войти / Регистрация по почте</button>
-    <button class="btn sec" onclick="authGoogle()">Google (демо)</button>
-  </div>
-
-  <div id="p-admin" class="card hidden">
-    <h3>Админ-панель</h3>
-    <p>Доступ открыт для администратора.</p>
-  </div>
-</div>
-<script>
-  let role = 'guest';
-  function tab(name) {
-    if (name === 'admin' && role !== 'admin') return alert('Нет прав');
-    ['home','chat','auth','admin'].forEach(x => document.getElementById('p-'+x).classList.toggle('hidden', x !== name));
-  }
-  function authEmail() {
-    const v = document.getElementById('em').value.trim().toLowerCase();
-    role = (v === 'admin@test.ru') ? 'admin' : 'user';
-    document.getElementById('admBtn').classList.toggle('hidden', role !== 'admin');
-    alert('Роль: ' + role);
-  }
-  function authGoogle() {
-    role = 'user';
-    document.getElementById('admBtn').classList.toggle('hidden', true);
-    alert('Вход через Google (демо)');
-  }
-  async function sendChat() {
-    const m = document.getElementById('msg').value.split('\\n').slice(0,2).join('\\n').trim();
-    const s = document.getElementById('sys').value.replace(/[\\r\\n]+/g,' ').trim();
-    if (!m && !s) return;
-    const box = document.getElementById('chatBox');
-    if (s) box.textContent += '[SYS] ' + s + '\\n';
-    if (m) box.textContent += 'Вы: ' + m + '\\n';
-    const r = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: m, system: s})
-    });
-    const d = await r.json();
-    box.textContent += 'ИИ: ' + (d.reply || '') + '\\n\\n';
-    document.getElementById('msg').value = '';
-    document.getElementById('sys').value = '';
-  }
-</script>
+<body style="background:#0b1120;color:#f8fafc;font-family:Arial,sans-serif;padding:20px;">
+  <h2>OmeniAi</h2>
+  <p>Положи файл index.html рядом с app.py, чтобы загрузился полный интерфейс.</p>
 </body>
 </html>
 """
@@ -351,7 +279,11 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(raw or "{}")
             except Exception:
                 data = {}
-            reply = generate_ai_reply(data.get("message", ""), data.get("system", ""))
+            reply = generate_ai_reply(
+                data.get("message", ""),
+                data.get("system", ""),
+                data.get("user_name", ""),
+            )
             self._send_json(200, {"reply": reply})
             return
         self._send_json(404, {"error": "Not found"})
