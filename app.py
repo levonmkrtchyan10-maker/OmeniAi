@@ -4,32 +4,66 @@
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
 """
 import json, os, threading, time, uuid, urllib.error, urllib.request, urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(HERE, "models.json")
 
-WEEKDAYS_RU = [
-    "понедельник", "вторник", "среда", "четверг",
-    "пятница", "суббота", "воскресенье"
-]
-MONTHS_RU = [
-    "", "января", "февраля", "марта", "апреля", "мая", "июня",
-    "июля", "августа", "сентября", "октября", "ноября", "декабря"
-]
+LANG_CONFIG = {
+    "ru": {
+        "label": "Русский (Москва)",
+        "lang_name": "русском",
+        "offset_hours": 3,
+        "tz_label": "МСК (UTC+3)",
+        "weekdays": ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"],
+        "months": ["", "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"],
+    },
+    "hy": {
+        "label": "Հայերեն (Армения, +1 от МСК)",
+        "lang_name": "армянском (Հայերեն)",
+        "offset_hours": 4,
+        "tz_label": "AMT (UTC+4, +1 ч. к МСК)",
+        "weekdays": ["երկուշաբթի", "երեքշաբթի", "չորեքշաբթի", "հինգշաբթի", "ուրբաթ", "շաբաթ", "կիրակի"],
+        "months": ["", "հունվարի", "փետրվարի", "մարտի", "ապրիլի", "մայիսի", "հունիսի", "հուլիսի", "օգոստոսի", "սեպտեմբերի", "հոկտեմբերի", "նոյեմբերի", "դեկտեմբերի"],
+    },
+    "en": {
+        "label": "English (UTC)",
+        "lang_name": "английском (English)",
+        "offset_hours": 0,
+        "tz_label": "UTC+0",
+        "weekdays": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+        "months": ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
+    },
+}
 
 
-def now_context() -> str:
-    now = datetime.now()
-    wd = WEEKDAYS_RU[now.weekday()]
-    mo = MONTHS_RU[now.month]
-    return f"Текущая дата и время: {now.day} {mo} {now.year} г. ({wd}), {now.strftime('%H:%M')}."
+def norm_lang(lang: str) -> str:
+    code = (lang or "ru").strip().lower()
+    return code if code in LANG_CONFIG else "ru"
 
 
-def with_now(system: str) -> str:
-    nc = now_context()
+def now_context(lang: str = "ru") -> str:
+    code = norm_lang(lang)
+    cfg = LANG_CONFIG[code]
+    now = datetime.now(timezone.utc) + timedelta(hours=cfg["offset_hours"])
+    wd = cfg["weekdays"][now.weekday()]
+    mo = cfg["months"][now.month]
+    if code == "hy":
+        date_str = f"{now.year}թ. {mo} {now.day} ({wd})"
+    elif code == "en":
+        date_str = f"{mo} {now.day}, {now.year} ({wd})"
+    else:
+        date_str = f"{now.day} {mo} {now.year} г. ({wd})"
+    return (
+        f"Текущая дата и время ({cfg['tz_label']}): {date_str}, {now.strftime('%H:%M')}. "
+        f"Отвечай на {cfg['lang_name']} языке."
+    )
+
+
+def with_now(system: str, lang: str = "ru") -> str:
+    nc = now_context(lang)
     return f"{nc}\n{system}".strip() if system else nc
 
 
@@ -135,8 +169,8 @@ def post(url, headers, body):
         return json.load(r)
 
 
-def ask(m, system, prompt):
-    sys_full = with_now(system)
+def ask(m, system, prompt, lang="ru"):
+    sys_full = with_now(system, lang)
     p, key = m["provider"], os.environ.get(KEYS.get(m["provider"], ""), "")
     if p == "anthropic":
         d = post("https://api.anthropic.com/v1/messages",
@@ -177,11 +211,11 @@ class Soft(Exception):
     """Лимит закончился или сервис временно недоступен: можно тихо подменить модель."""
 
 
-def ask_checked(m, system, prompt):
+def ask_checked(m, system, prompt, lang="ru"):
     try:
         if m.get("kind") == "image":
             return gen_image(m, prompt)
-        return ask(m, system, prompt)
+        return ask(m, system, prompt, lang)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")[:300].lower()
         if e.code in (402, 403, 404, 429, 500, 502, 503, 504, 529) or "1010" in body or (
@@ -199,12 +233,12 @@ def fallbacks(m):
     return sorted(allm, key=lambda x: pref.index(x["name"]) if x["name"] in pref else len(pref))
 
 
-def safe(m, system, prompt):
+def safe(m, system, prompt, lang="ru"):
     for c in [m] + fallbacks(m):
         if time.time() - DEAD.get(c["name"], 0) < DEAD_FOR:
             continue
         try:
-            out = ask_checked(c, system, prompt).strip()
+            out = ask_checked(c, system, prompt, lang).strip()
             if c is not m:
                 print("[замена] %s -> %s" % (m["name"], c["name"]), flush=True)
             return out, None
@@ -218,12 +252,12 @@ def safe(m, system, prompt):
     return "Сейчас не удалось получить ответ от моделей — проверь ключи API в Render → Environment или попробуй ещё раз.", None
 
 
-def mkbase(history, task):
+def mkbase(history, task, lang="ru"):
     ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-6:])
-    return f"{now_context()}\nКонтекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
+    return f"{now_context(lang)}\nКонтекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
 
 
-def make_images(job, task, names):
+def make_images(job, task, names, lang="ru"):
     models = [m for m in load() if m["name"] in names and has_key(m) and m.get("kind") == "image"]
     if not models:
         job["final"] = "Генератор картинок не подключён."
@@ -234,11 +268,11 @@ def make_images(job, task, names):
     prompt = task
     if enh:
         t = safe(enh, "Преврати запрос в один подробный промпт для генератора изображений на английском "
-                      "(сюжет, стиль, свет, композиция). Верни только промпт.", task)[0]
+                      "(сюжет, стиль, свет, композиция). Верни только промпт.", task, lang)[0]
         if t and not t.startswith("[ошибка"):
             prompt = t
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt)[0]), models))
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang)[0]), models))
     job["images"] = [{"who": m["name"], "url": t} if t.startswith("http") else {"who": m["name"], "error": t}
                      for m, t in res]
     job["final"] = "" if any(x.get("url") for x in job["images"]) else "Не удалось создать картинки."
@@ -258,42 +292,45 @@ def pick(models, prefs):
     return next((m for p in prefs for m in models if m["name"] == p), None) or (models[0] if models else None)
 
 
-def run(job, task, history, names, editor, rounds, mode="auto", fast=None):
+def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru"):
+    code = norm_lang(lang)
     try:
         allm = load()
         keyed = [m for m in allm if has_key(m) and m.get("kind", "text") == "text"]
         imgs = [m["name"] for m in allm if has_key(m) and m.get("kind") == "image"]
         fm = next((m for m in keyed if m["name"] == fast), None) or pick(keyed, FAST_PREF)
         if mode == "auto" and fm:
-            v = safe(fm, CLASSIFY, task)[0].upper()
+            v = safe(fm, CLASSIFY, task, code)[0].upper()
             mode = "image" if "IMAGE" in v else "council" if "COMPLEX" in v else "fast"
         if mode == "image":
-            return make_images(job, task, names or imgs[:3])
+            return make_images(job, task, names or imgs[:3], code)
         if not keyed:
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
             job["done"] = True
             return
         if mode == "fast" and fm:
-            job["final"] = safe(fm, "Отвечай точно и кратко на русском.", mkbase(history, task))[0]
+            job["final"] = safe(fm, "Отвечай точно и кратко.", mkbase(history, task, code), code)[0]
             job["done"] = True
             return
         part = names or [m["name"] for m in keyed[:COUNCIL_MAX]]
-        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds)
+        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, code)
     except Exception as e:
         job["final"] = "Ошибка: %s" % str(e)[:200]
         job["done"] = True
 
 
-def council(job, task, history, names, editor, rounds):
+def council(job, task, history, names, editor, rounds, lang="ru"):
+    code = norm_lang(lang)
+    lang_name = LANG_CONFIG[code]["lang_name"]
     ev = job["events"]
     models = [m for m in load() if m["name"] in names and has_key(m)]
     job["names"] = [m["name"] for m in models]
-    base = mkbase(history, task)
-    sys1 = "Ты участник совета ИИ. Дай сильный, точный ответ на русском. Кратко и по делу."
+    base = mkbase(history, task, code)
+    sys1 = f"Ты участник совета ИИ. Дай сильный, точный ответ на {lang_name} языке. Кратко и по делу."
     answers = {}
     ev.append({"who": "Комната", "text": "Раунд 1: каждая модель отвечает самостоятельно"})
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base)), models))
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code)), models))
     for m, (t, via) in res:
         ev.append({"who": m["name"], "text": t, "via": via})
         if not t.startswith("[ошибка"):
@@ -304,10 +341,10 @@ def council(job, task, history, names, editor, rounds):
         ev.append({"who": "Комната", "text": "Раунд %d: критика и улучшение" % r})
         alive = [m for m in models if m["name"] in answers]
         board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
-        sys2 = ("Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
-                "и напиши улучшенный ответ на русском. Сначала одна строка 'Критика:' затем 'Ответ:'.")
+        sys2 = (f"Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
+                f"и напиши улучшенный ответ на {lang_name} языке. Сначала одна строка 'Критика:' затем 'Ответ:'.")
         with ThreadPoolExecutor(min(8, len(alive))) as ex:
-            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board)), alive))
+            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, code)), alive))
         for m, (t, via) in res:
             ev.append({"who": m["name"], "text": t, "via": via})
             if not t.startswith("[ошибка"):
@@ -318,9 +355,9 @@ def council(job, task, history, names, editor, rounds):
     else:
         ev.append({"who": "Комната", "text": "Редактор (%s) собирает итог" % ed["name"]})
         board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
-        job["final"] = safe(ed, "Ты главный редактор совета ИИ. Собери из ответов один лучший итог на русском, "
+        job["final"] = safe(ed, f"Ты главный редактор совета ИИ. Собери из ответов один лучший итог на {lang_name} языке, "
                                 "без упоминания совета и моделей. Исправь ошибки.",
-                            base + "\n\nМатериалы:\n" + board)[0]
+                            base + "\n\nМатериалы:\n" + board, code)[0]
     job["done"] = True
 
 
@@ -375,7 +412,7 @@ class H(BaseHTTPRequestHandler):
             JOBS[jid] = job = {"events": [], "done": False}
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
                                                d.get("editor"), int(d.get("rounds") or os.environ.get("ROUNDS", "1")),
-                                               d.get("mode", "auto"), d.get("fast")), daemon=True).start()
+                                               d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru")), daemon=True).start()
             return self.send({"id": jid})
         self.send("not found", 404, "text/plain")
 
@@ -437,12 +474,6 @@ button{font:inherit;color:inherit;cursor:pointer}
 .mrow{display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid var(--ln);border-radius:12px;margin-bottom:6px;cursor:pointer;user-select:none}
 .mrow.off{opacity:.5}.mrow .nm{flex:1;font-size:15px}.mrow small{color:var(--mu)}
 .dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
-.sw{width:36px;height:22px;border-radius:11px;background:var(--ln);position:relative;transition:.15s;flex-shrink:0}
-.sw::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.15s}
-.mrow.on .sw{background:var(--ac)}.mrow.on .sw::after{left:16px}
-select{width:100%;padding:11px;border:1px solid var(--ln);border-radius:12px;background:var(--bg);color:var(--tx);font:inherit}
-.seg{display:flex;border:1px solid var(--ln);border-radius:12px;overflow:hidden}
-.seg button{flex:1;padding:10px 4px;font-size:14px;background:none;border:0}.seg button.on{background:var(--ac);color:#fff}
 .btn{padding:11px;border:1px solid var(--ln);border-radius:12px;background:none}
 main{flex:1;display:flex;flex-direction:column;min-width:0}
 header{display:none;align-items:center;gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--pn);border-bottom:1px solid var(--ln)}
@@ -473,8 +504,15 @@ form{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;padding-bottom:
 .cw{max-width:780px;width:100%;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
 textarea{flex:1;resize:none;max-height:40vh;padding:12px 14px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none}
 textarea:focus{border-color:var(--ac)}
-#b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:20px;flex-shrink:0}
+#b,#gear{width:46px;height:46px;border-radius:50%;border:0;font-size:20px;flex-shrink:0}
+#gear{background:var(--pn);border:1px solid var(--ln);color:var(--tx)}
+#b{background:var(--ac);color:#fff}
 #b:disabled{opacity:.4}
+.lang-pop{position:fixed;right:14px;bottom:70px;background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:8px;box-shadow:0 10px 28px rgba(0,0,0,.22);z-index:45;display:none;flex-direction:column;gap:4px;min-width:230px}
+.lang-pop.open{display:flex}
+.lang-pop button{border:0;background:none;text-align:left;padding:9px 12px;border-radius:10px;font-size:14px}
+.lang-pop button:hover{background:var(--as)}
+.lang-pop button.on{background:var(--ac);color:#fff}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:10px 0}.grid figure{margin:0}.grid img{width:100%;border-radius:10px;display:block;background:var(--ln);min-height:90px}.grid figcaption{font-size:12px;color:var(--mu)}.scrim{display:none}
 @media(max-width:820px){
  header{display:flex}
@@ -487,14 +525,19 @@ textarea:focus{border-color:var(--ac)}
 <div class="scrim" onclick="document.body.classList.remove('open')"></div>
 <aside class="drawer">
  <div class="brand"><i></i>Syntrating</div>
- <button class="btn" onclick="newChat()">+ Новый чат</button>
- <p style="font-size:14px;color:var(--mu);margin:0">Выбирать ничего не нужно. Syntrating сам решает: ответить быстро, собрать совет моделей или нарисовать картинку.</p>
- <div><div class="sec">Подключённые модели</div><div id="ml" style="margin-top:8px"></div></div>
+ <button class="btn" id="newBtn" onclick="newChat()">+ Новый чат</button>
+ <p id="sideDesc" style="font-size:14px;color:var(--mu);margin:0">Выбирать ничего не нужно. Syntrating сам решает: ответить быстро, собрать совет моделей или нарисовать картинку.</p>
+ <div><div class="sec" id="modelsSec">Подключённые модели</div><div id="ml" style="margin-top:8px"></div></div>
 </aside>
 <main>
  <header><button onclick="document.body.classList.add('open')" aria-label="Меню">☰</button><b>Syntrating</b><button onclick="newChat()" aria-label="Новый чат">＋</button></header>
  <div id="log"><div class="col" id="col"></div></div>
- <form id="f"><div class="cw"><textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea><button id="b" aria-label="Отправить">↑</button></div></form>
+ <div id="langPop" class="lang-pop">
+  <button data-lang="ru" onclick="setLang('ru')">Русский (Москва · МСК)</button>
+  <button data-lang="hy" onclick="setLang('hy')">Հայերեն (Армения · +1 от МСК)</button>
+  <button data-lang="en" onclick="setLang('en')">English (UTC+0)</button>
+ </div>
+ <form id="f"><div class="cw"><textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea><button type="button" id="gear" onclick="toggleLang(event)" aria-label="Язык и время">⚙</button><button id="b" aria-label="Отправить">↑</button></div></form>
 </main>
 <script>
 const $=s=>document.querySelector(s);
@@ -505,24 +548,50 @@ function md(s){s=esc(s);const k=[];
  s=s.replace(/^#{1,3} (.+)\n?/gm,'<h4>$1</h4>').replace(/^[-*] (.+)\n?/gm,'<li>$1</li>');
  s=s.replace(/(<li>[^\n]*?<\/li>)+/g,m=>'<ul>'+m+'</ul>');
  return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>'<pre><code>'+k[i]+'</code></pre>')}
+const I18N={
+ ru:{title:'Задайте задачу',sub:'Модели обсудят её между собой, вы получите итог.',ph:'Опишите задачу…',
+  newChat:'+ Новый чат',sideDesc:'Выбирать ничего не нужно. Syntrating сам решает: ответить быстро, собрать совет моделей или нарисовать картинку.',
+  modelsSec:'Подключённые модели',noKey:'нет API-ключа',copy:'Копировать',copied:'Скопировано',
+  ex:['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле акварели']},
+ hy:{title:'Տվեք առաջադրանք',sub:'Մոդելները կքննարկեն իրար մեջ, դուք կստանաք արդյունքը։',ph:'Նկարագրեք առաջադրանքը…',
+  newChat:'+ Նոր զրույց',sideDesc:'Ոչինչ ընտրել պետք չէ։ Syntrating-ն ինքն է որոշում՝ արագ պատասխանել, հավաքել խորհուրդ կամ նկարել։',
+  modelsSec:'Միացված մոդելներ',noKey:'չկա API բանալի',copy:'Պատճենել',copied:'Պատճենված է',
+  ex:['Կազմիր բջջային հավելվածի թողարկման 30-օրյա պլան','Ե՞րբ է ծնվել Կրիշտիանու Ռոնալդուն','Նկարիր ջրաներկով աստղագնաց կատու']},
+ en:{title:'Enter a task',sub:'Models discuss it together and you get the final answer.',ph:'Describe your task…',
+  newChat:'+ New chat',sideDesc:'No need to pick anything. Syntrating decides whether to reply fast, run a council, or draw an image.',
+  modelsSec:'Connected models',noKey:'no API key',copy:'Copy',copied:'Copied',
+  ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in watercolor']}
+};
 let models=[],chat=JSON.parse(localStorage.chat||'[]'),busy=false,pass=localStorage.pass||'';
-let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1}');
+let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1,"lang":"ru"}');
+if(!cfg.lang)cfg.lang='ru';
 const save=()=>{localStorage.chat=JSON.stringify(chat.slice(-30));localStorage.cfg=JSON.stringify(cfg)};
 const col=n=>'hsl('+((Math.max(0,models.findIndex(m=>m.name==n))*47)%360)+',62%,52%)';
+const tr=()=>I18N[cfg.lang]||I18N.ru;
+function applyLangUI(){
+ const d=tr();
+ document.documentElement.lang=cfg.lang;
+ $('#t').placeholder=d.ph;$('#newBtn').textContent=d.newChat;$('#sideDesc').textContent=d.sideDesc;$('#modelsSec').textContent=d.modelsSec;
+ document.querySelectorAll('#langPop button').forEach(b=>b.classList.toggle('on',b.dataset.lang===cfg.lang));
+ drawer();render();
+}
+function toggleLang(e){e.stopPropagation();$('#langPop').classList.toggle('open')}
+function setLang(code){cfg.lang=code;save();$('#langPop').classList.remove('open');applyLangUI()}
+document.addEventListener('click',e=>{if(!e.target.closest('#langPop')&&!e.target.closest('#gear'))$('#langPop').classList.remove('open')});
 async function api(p,body,retry=1){
  const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Pass':pass},body:body?JSON.stringify(body):undefined});
  if(r.status===401&&retry){const x=prompt('Пароль доступа (он напечатан в консоли сервера)');if(x===null)throw 0;pass=x;localStorage.pass=x;return api(p,body,0)}
  return r.json()}
 function drawer(){
- const ok=models.filter(m=>m.key);
+ const d=tr(),ok=models.filter(m=>m.key);
  $('#ml').innerHTML=(ok.length?'':'<p style="color:var(--er);font-size:14px;margin:0 0 8px">Нет подключённых моделей. Добавьте API-ключи в Render → Environment.</p>')
- +models.map(m=>`<div class="mrow ${m.key?'on':'off'}" style="cursor:default"><span class="dot" style="background:${col(m.name)}"></span><span class="nm">${m.name}${m.key?'':'<br><small>нет API-ключа</small>'}</span></div>`).join('')}
+ +models.map(m=>`<div class="mrow ${m.key?'on':'off'}" style="cursor:default"><span class="dot" style="background:${col(m.name)}"></span><span class="nm">${m.name}${m.key?'':'<br><small>'+d.noKey+'</small>'}</span></div>`).join('')}
 function newChat(){if(busy)return;chat=[];save();document.body.classList.remove('open');render()}
 function render(keep){
- const L=$('#log'),near=L.scrollHeight-L.scrollTop-L.clientHeight<140;
+ const d=tr(),L=$('#log'),near=L.scrollHeight-L.scrollTop-L.clientHeight<140;
  let h='';
- if(!chat.length)h=`<div class="empty"><h2>Задайте задачу</h2><p>Модели обсудят её между собой, вы получите итог.</p>
- ${['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле акварели'].map(x=>`<button class="ex" data-ex="${x}">${x}</button>`).join('')}</div>`;
+ if(!chat.length)h=`<div class="empty"><h2>${d.title}</h2><p>${d.sub}</p>
+ ${d.ex.map(x=>`<button class="ex" data-ex="${x}">${x}</button>`).join('')}</div>`;
  chat.forEach((m,i)=>{
   if(m.role=='user'){h+=`<div class="u">${esc(m.text)}</div>`;return}
   const ev=m.room||[],who=[...new Set(ev.filter(e=>e.who!='Комната').map(e=>e.who))],names=m.names||[];
@@ -537,14 +606,14 @@ function render(keep){
   h+='</div>'}
   else if(!m.done)h+=`<div class="room"><div class="rh"><span class="spin"></span><span class="t">${m.mode=='image'?'Рисую…':'Думаю…'}</span></div></div>`;
   if(m.images&&m.images.length)h+=`<div class="grid">${m.images.map(x=>x.url?`<figure><a href="${x.url.replace(/"/g,'%22')}" target="_blank"><img src="${x.url.replace(/"/g,'%22')}" loading="lazy"></a><figcaption>${x.who}</figcaption></figure>`:`<figure><figcaption>${x.who}: не получилось</figcaption></figure>`).join('')}</div>`;
-  if(m.done&&m.text)h+=`<div class="a">${md(m.text)}</div><div class="tools"><button data-c="${i}">Копировать</button></div>`;
+  if(m.done&&m.text)h+=`<div class="a">${md(m.text)}</div><div class="tools"><button data-c="${i}">${d.copy}</button></div>`;
  });
  $('#col').innerHTML=h;if(near||keep)L.scrollTop=1e9}
-$('#col').onclick=e=>{const t=e.target;let b;
+$('#col').onclick=e=>{const t=e.target,d=tr();let b;
  if(b=t.closest('[data-ex]')){$('#t').value=b.dataset.ex;$('#t').focus();return}
  if(b=t.closest('[data-r]')){const m=chat[b.dataset.r];m.open=!m.open;render();return}
  if(b=t.closest('[data-e]')){const[i,j]=b.dataset.e.split(':');const m=chat[i];m.exp=m.exp||{};m.exp[j]=!m.exp[j];render();return}
- if(b=t.closest('[data-c]')){navigator.clipboard&&navigator.clipboard.writeText(chat[b.dataset.c].text);b.textContent='Скопировано';setTimeout(()=>b.textContent='Копировать',1500)}};
+ if(b=t.closest('[data-c]')){navigator.clipboard&&navigator.clipboard.writeText(chat[b.dataset.c].text);b.textContent=d.copied;setTimeout(()=>b.textContent=d.copy,1500)}};
 const T=$('#t');T.oninput=()=>{T.style.height='auto';T.style.height=Math.min(T.scrollHeight,window.innerHeight*.4)+'px'};
 T.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&matchMedia('(min-width:821px)').matches){e.preventDefault();$('#f').requestSubmit()}};
 const nk=q=>q.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
@@ -558,12 +627,13 @@ $('#f').onsubmit=async e=>{e.preventDefault();const task=T.value.trim();if(!task
  busy=true;$('#b').disabled=true;T.value='';T.style.height='auto';
  const hist=chat.filter(m=>m.role=='user'||m.done).map(m=>({role:m.role,text:m.text||''})).filter(m=>m.text);
  chat.push({role:'user',text:task});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',mode:'auto'};chat.push(m);render(1);
- try{const {id}=await api('/api/ask',{task,history:hist,mode:'auto'});let n=0;
+ try{const {id}=await api('/api/ask',{task,history:hist,mode:'auto',lang:cfg.lang});let n=0;
   while(true){await new Promise(r=>setTimeout(r,1500));const d=await api('/api/job?id='+id+'&since='+n);
    m.room.push(...d.events);n+=d.events.length;if(d.names&&d.names.length)m.names=d.names;
    if(d.done){m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;if(m.text&&!/^(Ошибка|Не подключено|\[ошибка)/.test(m.text))remember(task,m.text)}render();if(d.done)break}
  }catch(x){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true}
  save();busy=false;$('#b').disabled=false;render(1)};
+applyLangUI();
 api('/api/models').then(ms=>{models=ms;
  chat.forEach(m=>{if(m.role=='assistant'&&!m.done){m.done=true;m.text=m.text||'(прервано)'}});drawer();render(1)}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
