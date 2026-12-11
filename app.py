@@ -10,8 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(HERE, "models.json")
 
-# ВАЖНО: "id" это идентификатор модели у провайдера. Для Claude он известен,
-# для остальных (особенно новых версий) это предположения: проверьте на сайте сервиса и поправьте.
+
 def T(name, provider, mid, **kw):
     return dict(name=name, provider=provider, id=mid, kind="text", **kw)
 
@@ -53,11 +52,11 @@ PAID = [
     I("Reve AI", "fal-ai/reve/text-to-image"),
 ]
 
+
 def F(name, provider, mid):
     return dict(name=name, provider=provider, id=mid, kind="text")
 
 
-# Бесплатный набор: у каждого сервиса свой дневной лимит. Id проверяйте на сайтах сервисов.
 FREE = [
     F("Llama 3.3 70B · Groq", "groq", "llama-3.3-70b-versatile"),
     F("GPT-OSS 120B · Groq", "groq", "openai/gpt-oss-120b"),
@@ -73,14 +72,19 @@ FREE = [
     dict(name="Картинки Pollinations (без ключа)", provider="pollinations", id="flux", kind="image", fallback=[]),
 ]
 DEFAULT = FREE
-KEYS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
-        "moonshot": "MOONSHOT_API_KEY", "openrouter": "OPENROUTER_API_KEY", "minimax": "MINIMAX_API_KEY",
-        "qwen": "DASHSCOPE_API_KEY", "zai": "ZAI_API_KEY", "fal": "FAL_KEY", "groq": "GROQ_API_KEY",
-        "mistral": "MISTRAL_API_KEY", "cerebras": "CEREBRAS_API_KEY"}
-BASES = {"openai": "https://api.openai.com/v1", "moonshot": "https://api.moonshot.ai/v1",
-         "openrouter": "https://openrouter.ai/api/v1", "minimax": "https://api.minimax.io/v1",
-         "qwen": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "zai": "https://api.z.ai/api/paas/v4", "groq": "https://api.groq.com/openai/v1",
-         "mistral": "https://api.mistral.ai/v1", "cerebras": "https://api.cerebras.ai/v1"}
+KEYS = {
+    "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
+    "moonshot": "MOONSHOT_API_KEY", "openrouter": "OPENROUTER_API_KEY", "minimax": "MINIMAX_API_KEY",
+    "qwen": "DASHSCOPE_API_KEY", "zai": "ZAI_API_KEY", "fal": "FAL_KEY", "groq": "GROQ_API_KEY",
+    "mistral": "MISTRAL_API_KEY", "cerebras": "CEREBRAS_API_KEY"
+}
+BASES = {
+    "openai": "https://api.openai.com/v1", "moonshot": "https://api.moonshot.ai/v1",
+    "openrouter": "https://openrouter.ai/api/v1", "minimax": "https://api.minimax.io/v1",
+    "qwen": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "zai": "https://api.z.ai/api/paas/v4",
+    "groq": "https://api.groq.com/openai/v1", "mistral": "https://api.mistral.ai/v1",
+    "cerebras": "https://api.cerebras.ai/v1"
+}
 
 
 def load():
@@ -96,8 +100,15 @@ def has_key(m):
 
 
 def post(url, headers, body):
-    req = urllib.request.Request(url, json.dumps(body).encode(),
-                                 {"Content-Type": "application/json", **headers})
+    req = urllib.request.Request(
+        url,
+        json.dumps(body).encode(),
+        {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            **headers,
+        },
+    )
     with urllib.request.urlopen(req, timeout=240) as r:
         return json.load(r)
 
@@ -124,7 +135,7 @@ def ask(m, system, prompt):
 
 
 def gen_image(m, prompt):
-    if m["provider"] == "pollinations":   # сервис без ключа: сама ссылка и есть картинка
+    if m["provider"] == "pollinations":
         return "https://image.pollinations.ai/prompt/%s?width=768&height=768&nologo=true&model=%s" % (
             urllib.parse.quote(prompt[:600]), m["id"])
     key = os.environ.get(KEYS[m["provider"]], "")
@@ -134,9 +145,8 @@ def gen_image(m, prompt):
 
 JOBS = {}
 
-
 QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity")
-DEAD = {}          # модель -> когда закончился лимит (на 10 минут её не трогаем)
+DEAD = {}
 DEAD_FOR = 600
 
 
@@ -151,16 +161,15 @@ def ask_checked(m, system, prompt):
         return ask(m, system, prompt)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")[:300].lower()
-        if e.code in (402, 404, 429, 500, 502, 503, 504, 529) or (
+        if e.code in (402, 403, 404, 429, 500, 502, 503, 504, 529) or "1010" in body or (
                 e.code in (400, 403) and any(w in body for w in QUOTA_WORDS)):
-            raise Soft(body)
+            raise Soft(body or f"http {e.code}")
         raise Exception("HTTP %d: %s" % (e.code, body[:120]))
-    except OSError as e:           # таймауты и обрывы связи
+    except OSError as e:
         raise Soft(str(e))
 
 
 def fallbacks(m):
-    """Запасные модели: сначала из поля "fallback" в models.json, потом все остальные с ключом."""
     allm = [x for x in load() if has_key(x) and x["name"] != m["name"]
             and x.get("kind", "text") == m.get("kind", "text")]
     pref = m.get("fallback", [])
@@ -168,13 +177,12 @@ def fallbacks(m):
 
 
 def safe(m, system, prompt):
-    """Возвращает (текст, имя_запасной_модели или None). Лимиты обрабатываются без шума."""
     for c in [m] + fallbacks(m):
         if time.time() - DEAD.get(c["name"], 0) < DEAD_FOR:
             continue
         try:
             out = ask_checked(c, system, prompt).strip()
-            if c is not m:   # замена видна только в логе сервера, не в интерфейсе
+            if c is not m:
                 print("[замена] %s -> %s" % (m["name"], c["name"]), flush=True)
             return out, None
         except Soft as why:
@@ -184,7 +192,7 @@ def safe(m, system, prompt):
             if c is m:
                 return "[ошибка: %s]" % str(e)[:200], None
             DEAD[c["name"]] = time.time()
-    return "[ошибка: у всех моделей закончились лимиты]", None
+    return "Сейчас не удалось получить ответ от моделей — проверь ключи API в Render → Environment или попробуй ещё раз.", None
 
 
 def mkbase(history, task):
@@ -218,9 +226,9 @@ CLASSIFY = ("Ответь одним словом. IMAGE: человек про�
             "иллюстрацию, логотип, фото. SIMPLE: короткий фактический или бытовой вопрос, ответ можно дать "
             "сразу (дата, факт, перевод, определение). COMPLEX: нужен анализ, код, план, сравнение, "
             "длинный текст или высок риск ошибки.")
-EDITOR_PREF = ["Claude Fable 5.2", "Gemini Flash (бесплатно)"]     # кто собирает итог, если есть ключ
-FAST_PREF = ["Claude Haiku 5.5", "Llama 3.3 70B · Groq"]           # кто отвечает на простое
-COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "5"))              # сколько моделей в обсуждении
+EDITOR_PREF = ["Claude Fable 5.2", "Gemini Flash (бесплатно)"]
+FAST_PREF = ["Claude Haiku 5.5", "Llama 3.3 70B · Groq"]
+COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "5"))
 
 
 def pick(models, prefs):
@@ -354,7 +362,6 @@ _PNG = {}
 
 
 def icon_png(n):
-    """PNG-иконка нужного размера (рисуется один раз, без внешних библиотек)."""
     if n in _PNG:
         return _PNG[n]
     circles = [(.5, .30, .11, (255, 255, 255)), (.29, .66, .11, (159, 176, 255)), (.71, .66, .11, (127, 224, 214))]
@@ -545,7 +552,7 @@ if __name__ == "__main__":
     load()
     phone = "--phone" in sys.argv
     port = int(os.environ.get("PORT", "8000"))
-    if os.environ.get("PORT"):  # режим хостинга (Render и т.п.)
+    if os.environ.get("PORT"):
         if not os.environ.get("ACCESS_PASSWORD"):
             sys.exit("Задайте переменную ACCESS_PASSWORD (пароль для входа), иначе сервис открыт всем.")
         print("Сервер запущен на порту %d" % port)
