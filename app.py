@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+0#!/usr/bin/env python3
 """Syntrating: чат, где несколько ИИ обсуждают задачу в закрытой комнате,
 а в основной чат приходит только итоговый ответ.
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
@@ -700,3 +700,4 @@ applyLangUI();
 api('/api/models').then(ms=>{models=ms}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
+"""
