@@ -422,7 +422,14 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
             job["done"] = True
             return
         if mode == "fast" and fm:
-            ans = safe(fm, "Отвечай точно, кратко и по делу.", mkbase(history, task, code, atts), code, job, max_tokens=500)[0]
+            ans = safe(
+                fm,
+                "Отвечай точно, кратко и по делу. Пиши чистым читаемым текстом без LaTeX-команд (не используй \\(, \\), \\[, \\], \\frac, фигурные скобки). Формулы пиши просто, например: V = W / q, м³.",
+                mkbase(history, task, code, atts),
+                code,
+                job,
+                max_tokens=500,
+            )[0]
             job["final"] = "Запрос отменён." if is_cancelled(job) else ans
             job["done"] = True
             return
@@ -444,7 +451,10 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
         models = [m for m in load() if m["name"] in names and has_key(m)][:COUNCIL_MAX]
     job["names"] = [m["name"] for m in models]
     base = mkbase(history, task, code, attachments)
-    sys1 = f"Ты участник совета ИИ. Дай точный и полезный ответ на {lang_name} языке. Кратко и без воды."
+    sys1 = (
+        f"Ты участник совета ИИ. Дай точный и полезный ответ на {lang_name} языке. "
+        f"Кратко, без воды и без LaTeX-команд (не используй \\(, \\), \\[, \\], \\frac, фигурные скобки; формулы пиши простым текстом)."
+    )
     answers = {}
     ev.append({"who": "Комната", "text": "Совет: участники готовят ответы"})
     with ThreadPoolExecutor(min(2, len(models) or 1)) as ex:
@@ -472,7 +482,8 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
         board = "\n\n".join("### %s\n%s" % (k, v[:950]) for k, v in answers.items())
         job["final"] = safe(
             ed,
-            f"Ты главный редактор. Объедини ответы в один чёткий, полный и точный итог на {lang_name} языке, без упоминания совета и моделей.",
+            f"Ты главный редактор. Объедини ответы в один чёткий, полный и точный итог на {lang_name} языке, "
+            f"без упоминания совета и моделей. Пиши чистым текстом без LaTeX-команд (\\(, \\), \\[, \\], \\frac, скобок вида {{...}}).",
             base + "\n\nОтветы:\n" + board,
             code,
             job,
@@ -741,7 +752,19 @@ textarea:focus{border-color:var(--ac)}
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-function md(s){s=esc(s);const k=[],bt=String.fromCharCode(96);
+function cleanTex(s){
+ return String(s||'')
+  .replace(/\\\[([\s\S]*?)\\\]/g,(_,m)=>m.trim())
+  .replace(/\\\(([\s\S]*?)\\\)/g,(_,m)=>m.trim())
+  .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,'($1) / ($2)')
+  .replace(/\\text\{([^{}]+)\}/g,'$1')
+  .replace(/\\cdot/g,'·')
+  .replace(/\\times/g,'×')
+  .replace(/\^{([^{}]+)}/g,'^$1')
+  .replace(/_{([^{}]+)}/g,'_$1')
+  .replace(/[{}]/g,'');
+}
+function md(s){s=esc(cleanTex(s));const k=[],bt=String.fromCharCode(96);
  const fenceRe=new RegExp(bt+bt+bt+'[\\w-]*\\n?([\\s\\S]*?)'+bt+bt+bt,'g');
  const codeRe=new RegExp(bt+'([^'+bt+'\\n]+)'+bt,'g');
  s=s.replace(fenceRe,(_,c)=>{k.push(c);return "\u0000"+(k.length-1)+"\u0000"});
