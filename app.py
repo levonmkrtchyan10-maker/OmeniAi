@@ -247,7 +247,6 @@ def fallbacks(m):
     allm = [x for x in load() if has_key(x) and x["name"] != m["name"]
             and x.get("kind", "text") == m.get("kind", "text")]
     pref = m.get("fallback", [])
-    other_prov = 0 if m.get("provider") != x.get("provider") else 1
     return sorted(
         allm,
         key=lambda x: (
