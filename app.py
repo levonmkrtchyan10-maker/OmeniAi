@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(HERE, "models.json")
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "500"))
 
 LANG_CONFIG = {
     "ru": {
@@ -126,7 +127,6 @@ FREE = [
     F("Gemma 4 31B · OpenRouter", "openrouter", "google/gemma-4-31b-it:free"),
     F("Qwen3 Next 80B · OpenRouter", "openrouter", "qwen/qwen3-next-80b-a3b-instruct:free"),
     F("Llama 3.3 70B · OpenRouter", "openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
-    # Умные модели разных семейств и провайдеров (без Cerebras)
     F("DeepSeek R1 · OpenRouter", "openrouter", "deepseek/deepseek-r1:free"),
     F("DeepSeek V3 · OpenRouter", "openrouter", "deepseek/deepseek-chat-v3-0324:free"),
     F("Qwen3 235B A22B · OpenRouter", "openrouter", "qwen/qwen3-235b-a22b:free"),
@@ -283,6 +283,19 @@ def gen_image(m, prompt):
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 
+
+def register_job(job):
+    jid = uuid.uuid4().hex
+    job.setdefault("ts", time.time())
+    with JOBS_LOCK:
+        if len(JOBS) >= MAX_JOBS:
+            oldest = sorted(JOBS.items(), key=lambda kv: kv[1].get("ts", 0))[:max(1, len(JOBS) - MAX_JOBS + 50)]
+            for k, _ in oldest:
+                JOBS.pop(k, None)
+        JOBS[jid] = job
+    return jid
+
+
 QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity", "rate limit")
 DEAD = {}
 DEAD_FOR = int(os.environ.get("DEAD_FOR", "120"))
@@ -412,48 +425,46 @@ def mkbase(history, task, lang="ru", attachments=None, user_name=""):
 
 
 def make_images(job, task, names, lang="ru", user_name=""):
-    if is_cancelled(job):
-        job["final"] = "Запрос отменён."
+    try:
+        if is_cancelled(job):
+            job["final"] = "Запрос отменён."
+            return
+        models = [m for m in load() if m["name"] in names and has_key(m) and m.get("kind") == "image"]
+        if not models:
+            models = [m for m in load() if has_key(m) and m.get("kind") == "image"]
+        if not models:
+            job["final"] = "Генератор картинок не подключён."
+            return
+        prompt = task
+        texts = [x for x in load() if has_key(x) and not is_dead(x) and x.get("kind", "text") == "text"]
+        enh = next((x for x in texts if "Flash-Lite" in x["name"] or "Groq" in x["name"]), None) or (texts[0] if texts else None)
+        if enh and not is_cancelled(job):
+            t = safe(
+                enh,
+                "Преврати запрос в один краткий точный промпт на английском для генератора картинок. Только промпт.",
+                task,
+                lang,
+                job,
+                max_tokens=140,
+                allow_fallback=True,
+                user_name=user_name,
+            )[0]
+            if t and not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты") and t != "(отменено)":
+                prompt = t
+        if is_cancelled(job):
+            job["final"] = "Запрос отменён."
+            return
+        selected = models[:1]
+        with ThreadPoolExecutor(1) as ex:
+            res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=True, user_name=user_name)[0]), selected))
+        if is_cancelled(job):
+            job["final"] = "Запрос отменён."
+            return
+        job["images"] = [{"who": m["name"], "url": t} if t.startswith("http") else {"who": m["name"], "error": t}
+                         for m, t in res]
+        job["final"] = "" if any(x.get("url") for x in job["images"]) else "Не удалось создать картинки."
+    finally:
         job["done"] = True
-        return
-    models = [m for m in load() if m["name"] in names and has_key(m) and m.get("kind") == "image"]
-    if not models:
-        models = [m for m in load() if has_key(m) and m.get("kind") == "image"]
-    if not models:
-        job["final"] = "Генератор картинок не подключён."
-        job["done"] = True
-        return
-    prompt = task
-    texts = [x for x in load() if has_key(x) and not is_dead(x) and x.get("kind", "text") == "text"]
-    enh = next((x for x in texts if "Flash-Lite" in x["name"] or "Groq" in x["name"]), None) or (texts[0] if texts else None)
-    if enh and not is_cancelled(job):
-        t = safe(
-            enh,
-            "Преврати запрос в один краткий точный промпт на английском для генератора картинок. Только промпт.",
-            task,
-            lang,
-            job,
-            max_tokens=140,
-            allow_fallback=True,
-            user_name=user_name,
-        )[0]
-        if t and not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты") and t != "(отменено)":
-            prompt = t
-    if is_cancelled(job):
-        job["final"] = "Запрос отменён."
-        job["done"] = True
-        return
-    selected = models[:1]
-    with ThreadPoolExecutor(1) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=True, user_name=user_name)[0]), selected))
-    if is_cancelled(job):
-        job["final"] = "Запрос отменён."
-        job["done"] = True
-        return
-    job["images"] = [{"who": m["name"], "url": t} if t.startswith("http") else {"who": m["name"], "error": t}
-                     for m, t in res]
-    job["final"] = "" if any(x.get("url") for x in job["images"]) else "Не удалось создать картинки."
-    job["done"] = True
 
 
 EDITOR_PREF = [
@@ -484,11 +495,9 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
     try:
         if has_profanity(task) or has_profanity(uname):
             job["final"] = "Сообщение или имя содержат недопустимую лексику. Пожалуйста, переформулируйте без мата."
-            job["done"] = True
             return
         if is_cancelled(job):
             job["final"] = "Запрос отменён."
-            job["done"] = True
             return
         allm = load()
         keyed = [m for m in allm if has_key(m) and m.get("kind", "text") == "text"]
@@ -497,10 +506,10 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         if mode == "auto":
             mode = classify_local(task, bool(atts))
         if mode == "image":
-            return make_images(job, task, names or imgs[:1], code, user_name=uname)
+            make_images(job, task, names or imgs[:1], code, user_name=uname)
+            return
         if not keyed:
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
-            job["done"] = True
             return
         if mode == "fast" and fm:
             ans = safe(
@@ -514,7 +523,6 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
                 user_name=uname,
             )[0]
             job["final"] = "Запрос отменён." if is_cancelled(job) else ans
-            job["done"] = True
             return
         live_keyed = [m for m in keyed if not is_dead(m)] or keyed
         part = names or [m["name"] for m in live_keyed[:COUNCIL_MAX]]
@@ -522,6 +530,7 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         council(job, task, history, part, ed_model["name"] if ed_model else None, 1, code, atts, user_name=uname)
     except Exception as e:
         job["final"] = "Ошибка: %s" % str(e)[:200]
+    finally:
         job["done"] = True
 
 
@@ -544,7 +553,6 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
         res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850, allow_fallback=True, user_name=user_name)), models))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
-        job["done"] = True
         return
     for m, (t, via) in res:
         label = f"{m['name']} → {via}" if via else m["name"]
@@ -553,7 +561,6 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
             answers[label] = t
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
-        job["done"] = True
         return
     all_live = [m for m in load() if has_key(m) and m.get("kind", "text") == "text" and not is_dead(m)]
     ed = next((m for m in all_live if m["name"] == editor), None) or pick_live(all_live, EDITOR_PREF)
@@ -575,7 +582,6 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
             allow_fallback=True,
             user_name=user_name,
         )[0]
-    job["done"] = True
 
 
 def build_admin_snapshot():
@@ -679,9 +685,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send({"ok": True, **build_admin_snapshot()})
             return self.send({"ok": False, "error": "Неверный формат списка"}, 400)
         if self.path == "/api/ask":
-            jid = uuid.uuid4().hex
-            with JOBS_LOCK:
-                JOBS[jid] = job = {"events": [], "done": False, "cancel": False}
+            job = {"events": [], "done": False, "cancel": False}
+            jid = register_job(job)
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
                                                d.get("editor"), int(d.get("rounds") or os.environ.get("ROUNDS", "1")),
                                                d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru"),
