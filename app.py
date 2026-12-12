@@ -120,14 +120,13 @@ FREE = [
     F("Flint V1.1 · OpenRouter", "openrouter", "recursive/flint-v1.1:free"),
     F("Nemotron 3 Nano · OpenRouter", "openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
     F("Mistral Small", "mistral", "mistral-small-latest"),
-    F("Llama 70B · Cerebras", "cerebras", "llama-3.3-70b"),
     F("GLM Flash", "zai", "glm-4.7-flash"),
     F("OpenRouter Auto-Free", "openrouter", "openrouter/free"),
     F("GPT-OSS 120B · OpenRouter", "openrouter", "openai/gpt-oss-120b:free"),
     F("Gemma 4 31B · OpenRouter", "openrouter", "google/gemma-4-31b-it:free"),
     F("Qwen3 Next 80B · OpenRouter", "openrouter", "qwen/qwen3-next-80b-a3b-instruct:free"),
     F("Llama 3.3 70B · OpenRouter", "openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
-    # +20 умных моделей разных семейств и провайдеров
+    # Умные модели разных семейств и провайдеров (без Cerebras)
     F("DeepSeek R1 · OpenRouter", "openrouter", "deepseek/deepseek-r1:free"),
     F("DeepSeek V3 · OpenRouter", "openrouter", "deepseek/deepseek-chat-v3-0324:free"),
     F("Qwen3 235B A22B · OpenRouter", "openrouter", "qwen/qwen3-235b-a22b:free"),
@@ -140,11 +139,9 @@ FREE = [
     F("Phi-4 Reasoning · OpenRouter", "openrouter", "microsoft/phi-4-reasoning:free"),
     F("Hermes 3 70B · OpenRouter", "openrouter", "nousresearch/hermes-3-llama-3.1-70b:free"),
     F("Qwen3 Coder · OpenRouter", "openrouter", "qwen/qwen3-coder:free"),
-    F("DeepSeek V3.1 · Groq", "groq", "deepseek-r1-distill-llama-70b"),
+    F("DeepSeek Distill 70B · Groq", "groq", "deepseek-r1-distill-llama-70b"),
     F("Mistral Medium", "mistral", "mistral-medium-latest"),
     F("Codestral", "mistral", "codestral-latest"),
-    F("Llama 3.1 8B · Cerebras", "cerebras", "llama3.1-8b"),
-    F("Qwen3 32B · Cerebras", "cerebras", "qwen-3-32b"),
     F("GLM-4.6", "zai", "glm-4.6"),
     F("Kimi K2 Instruct · Groq", "groq", "moonshotai/kimi-k2-instruct"),
     F("Gemma 4 12B · OpenRouter", "openrouter", "google/gemma-4-12b-it:free"),
@@ -192,14 +189,13 @@ KEYS = {
     "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
     "moonshot": "MOONSHOT_API_KEY", "openrouter": "OPENROUTER_API_KEY", "minimax": "MINIMAX_API_KEY",
     "qwen": "DASHSCOPE_API_KEY", "zai": "ZAI_API_KEY", "fal": "FAL_KEY", "groq": "GROQ_API_KEY",
-    "mistral": "MISTRAL_API_KEY", "cerebras": "CEREBRAS_API_KEY"
+    "mistral": "MISTRAL_API_KEY"
 }
 BASES = {
     "openai": "https://api.openai.com/v1", "moonshot": "https://api.moonshot.ai/v1",
     "openrouter": "https://openrouter.ai/api/v1", "minimax": "https://api.minimax.io/v1",
     "qwen": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "zai": "https://api.z.ai/api/paas/v4",
-    "groq": "https://api.groq.com/openai/v1", "mistral": "https://api.mistral.ai/v1",
-    "cerebras": "https://api.cerebras.ai/v1"
+    "groq": "https://api.groq.com/openai/v1", "mistral": "https://api.mistral.ai/v1"
 }
 
 STATS_LOCK = threading.Lock()
@@ -792,7 +788,6 @@ button{cursor:pointer}
 .hitem{width:100%;text-align:left;padding:10px 12px;border:1px solid var(--ln);border-radius:12px;background:var(--bg);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hitem.on{border-color:var(--ac);background:var(--as)}
 .drawer-foot{border-top:1px solid var(--ln);padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;position:relative}
-.foot-label{font-size:13px;color:var(--mu)}
 #gear{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:transparent;color:var(--tx);flex-shrink:0;display:flex;align-items:center;justify-content:center}
 .lang-pop{position:fixed;left:16px;bottom:72px;background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:8px;box-shadow:0 10px 28px rgba(0,0,0,.22);z-index:50;display:none;flex-direction:column;gap:4px;min-width:230px}
 .lang-pop.open{display:flex}
@@ -983,21 +978,21 @@ const CENTER_LOGO_HTML=`""" + LOGO_CENTER_SVG + r"""`;
 const I18N={
  ru:{title:'Задайте задачу',sub:'Чат готов. Прошлые чаты сохранены в меню.',ph:'Опишите задачу…',
   newChat:'+ Новый чат',histSec:'Сохранённые чаты',noChats:'Пока нет сохранённых чатов',
-  footLabel:'Язык и время',copy:'Копировать',copied:'Скопировано',
+  copy:'Копировать',copied:'Скопировано',
   addPhoto:'Добавить фото',addFile:'Добавить файл',
   swearWarn:'Нельзя отправлять сообщения с матом. Напишите вежливо и по делу.',
   nameSwear:'Имя не должно содержать мат.',
   ex:['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле 3D-рендера']},
  hy:{title:'Տվեք առաջադրանք',sub:'Զրույցը պատրաստ է։ Նախորդ զրույցները պահված են մենյուում։',ph:'Նկարագրեք առաջադրանքը…',
   newChat:'+ Նոր զրույց',histSec:'Պահպանված զրույցներ',noChats:'Պահպանված զրույցներ չկան',
-  footLabel:'Լեզու և ժամ',copy:'Պատճենել',copied:'Պատճենված է',
+  copy:'Պատճենել',copied:'Պատճենված է',
   addPhoto:'Ավելացնել նկար',addFile:'Ավելացնել ֆայլ',
   swearWarn:'Արգելվում է հայհոյանք պարունակող հաղորդագրություններ ուղարկել։',
   nameSwear:'Անունը չի կարող պարունակել հայհոյանք։',
   ex:['Կազմիր բջջային հավելվածի թողարկման 30-օրյա պլան','Ե՞րբ է ծնվել Կրիշտիանու Ռոնալդուն','Նկարիր 3D ռենդեր ոճով տիեզերագնաց կատու']},
  en:{title:'Enter a task',sub:'Chat is ready. Past chats are saved in the menu.',ph:'Describe your task…',
   newChat:'+ New chat',histSec:'Saved chats',noChats:'No saved chats yet',
-  footLabel:'Language & time',copy:'Copy',copied:'Copied',
+  copy:'Copy',copied:'Copied',
   addPhoto:'Add photo',addFile:'Add file',
   swearWarn:'Profanity is not allowed in messages.',
   nameSwear:'Name cannot contain profanity.',
