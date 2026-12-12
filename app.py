@@ -1,4 +1,4 @@
-0#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Syntrating: чат, где несколько ИИ обсуждают задачу в закрытой комнате,
 а в основной чат приходит только итоговый ответ.
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
@@ -113,10 +113,24 @@ def F(name, provider, mid):
     return dict(name=name, provider=provider, id=mid, kind="text")
 
 
+def P(name, mid):
+    return dict(name=name, provider="pollinations", id=mid, kind="image", fallback=[])
+
+
 FREE = [
     F("Llama 3.3 70B · Groq", "groq", "llama-3.3-70b-versatile"),
-    F("GPT-OSS 120B · Groq", "groq", "openai/gpt-oss-120b"),
     F("Gemini Flash (бесплатно)", "gemini", "gemini-2.5-flash"),
+    F("GPT-OSS 120B · Groq", "groq", "openai/gpt-oss-120b"),
+    F("Nemotron 3 Ultra · OpenRouter", "openrouter", "nvidia/nemotron-3-ultra:free"),
+    F("Gemini 2.5 Flash-Lite", "gemini", "gemini-2.5-flash-lite"),
+    F("GPT-OSS 20B · Groq", "groq", "openai/gpt-oss-20b"),
+    F("Muse Ember 1.1 · OpenRouter", "openrouter", "meta/muse-ember-1.1:free"),
+    F("Qwen3.8 27B · Groq", "groq", "qwen/qwen3.8-27b"),
+    F("Gemma 4 26B A4B · OpenRouter", "openrouter", "google/gemma-4-26b-a4b-it:free"),
+    F("Muse Spark Open · Groq", "groq", "meta-models/muse-spark-open"),
+    F("Nemotron 3.5 Super · OpenRouter", "openrouter", "nvidia/nemotron-3.5-super-vl:free"),
+    F("Flint V1.1 · OpenRouter", "openrouter", "recursive/flint-v1.1:free"),
+    F("Nemotron 3 Nano · OpenRouter", "openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
     F("Mistral Small", "mistral", "mistral-small-latest"),
     F("Llama 70B · Cerebras", "cerebras", "llama-3.3-70b"),
     F("GLM Flash", "zai", "glm-4.7-flash"),
@@ -125,7 +139,10 @@ FREE = [
     F("Gemma 4 31B · OpenRouter", "openrouter", "google/gemma-4-31b-it:free"),
     F("Qwen3 Next 80B · OpenRouter", "openrouter", "qwen/qwen3-next-80b-a3b-instruct:free"),
     F("Llama 3.3 70B · OpenRouter", "openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
-    dict(name="Картинки Pollinations (без ключа)", provider="pollinations", id="flux", kind="image", fallback=[]),
+    P("Картинки Pollinations (без ключа)", "flux"),
+    P("3D-рендер Pollinations (без ключа)", "flux-3d"),
+    P("GPT-Image Pollinations (без ключа)", "gptimage"),
+    P("Seedream Pollinations (без ключа)", "seedream"),
 ]
 DEFAULT = FREE
 KEYS = {
@@ -204,7 +221,7 @@ JOBS = {}
 
 QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity")
 DEAD = {}
-DEAD_FOR = 600
+DEAD_FOR = int(os.environ.get("DEAD_FOR", "120"))
 
 
 class Soft(Exception):
@@ -230,7 +247,15 @@ def fallbacks(m):
     allm = [x for x in load() if has_key(x) and x["name"] != m["name"]
             and x.get("kind", "text") == m.get("kind", "text")]
     pref = m.get("fallback", [])
-    return sorted(allm, key=lambda x: pref.index(x["name"]) if x["name"] in pref else len(pref))
+    other_prov = 0 if m.get("provider") != x.get("provider") else 1
+    return sorted(
+        allm,
+        key=lambda x: (
+            0 if x["name"] in pref else 1,
+            pref.index(x["name"]) if x["name"] in pref else 0,
+            0 if x.get("provider") != m.get("provider") else 1,
+        ),
+    )
 
 
 def safe(m, system, prompt, lang="ru"):
@@ -241,7 +266,7 @@ def safe(m, system, prompt, lang="ru"):
             out = ask_checked(c, system, prompt, lang).strip()
             if c is not m:
                 print("[замена] %s -> %s" % (m["name"], c["name"]), flush=True)
-            return out, None
+            return out, c["name"] if c is not m else None
         except Soft as why:
             print("[недоступна] %s: %s" % (c["name"], str(why)[:120]), flush=True)
             DEAD[c["name"]] = time.time()
@@ -253,7 +278,7 @@ def safe(m, system, prompt, lang="ru"):
 
 
 def mkbase(history, task, lang="ru"):
-    ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-6:])
+    ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-4:])
     return f"{now_context(lang)}\nКонтекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
 
 
@@ -264,7 +289,7 @@ def make_images(job, task, names, lang="ru"):
         job["done"] = True
         return
     texts = [x for x in load() if has_key(x) and x.get("kind", "text") == "text"]
-    enh = next((x for x in texts if x["name"] == "Claude Haiku 5.5"), None) or (texts[0] if texts else None)
+    enh = next((x for x in texts if "Groq" in x["name"] or "Flash" in x["name"]), None) or (texts[0] if texts else None)
     prompt = task
     if enh:
         t = safe(enh, "Преврати запрос в один подробный промпт для генератора изображений на английском "
@@ -280,12 +305,22 @@ def make_images(job, task, names, lang="ru"):
 
 
 CLASSIFY = ("Ответь одним словом. IMAGE: человек просит нарисовать, сгенерировать или создать картинку, "
-            "иллюстрацию, логотип, фото. SIMPLE: короткий фактический или бытовой вопрос, ответ можно дать "
+            "иллюстрацию, логотип, фото, 3D-рендер. SIMPLE: короткий фактический или бытовой вопрос, ответ можно дать "
             "сразу (дата, факт, перевод, определение). COMPLEX: нужен анализ, код, план, сравнение, "
             "длинный текст или высок риск ошибки.")
-EDITOR_PREF = ["Claude Fable 5.2", "Gemini Flash (бесплатно)"]
-FAST_PREF = ["Claude Haiku 5.5", "Llama 3.3 70B · Groq"]
-COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "5"))
+EDITOR_PREF = [
+    "Gemini Flash (бесплатно)",
+    "GPT-OSS 120B · Groq",
+    "Nemotron 3 Ultra · OpenRouter",
+    "Muse Ember 1.1 · OpenRouter",
+]
+FAST_PREF = [
+    "Llama 3.3 70B · Groq",
+    "Gemini 2.5 Flash-Lite",
+    "GPT-OSS 20B · Groq",
+    "Gemma 4 26B A4B · OpenRouter",
+]
+COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "3"))
 
 
 def pick(models, prefs):
@@ -564,15 +599,15 @@ const I18N={
  ru:{title:'Задайте задачу',sub:'Новый чат открыт. Прошлые чаты сохранены в меню.',ph:'Опишите задачу…',
   newChat:'+ Новый чат',histSec:'Сохранённые чаты',noChats:'Пока нет сохранённых чатов',
   footLabel:'Язык и время',copy:'Копировать',copied:'Скопировано',
-  ex:['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле акварели']},
+  ex:['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле 3D-рендера']},
  hy:{title:'Տվեք առաջադրանք',sub:'Նոր զրույցը բաց է։ Նախորդ զրույցները պահված են մենյուում։',ph:'Նկարագրեք առաջադրանքը…',
   newChat:'+ Նոր զրույց',histSec:'Պահպանված զրույցներ',noChats:'Պահպանված զրույցներ չկան',
   footLabel:'Լեզու և ժամ',copy:'Պատճենել',copied:'Պատճենված է',
-  ex:['Կազմիր բջջային հավելվածի թողարկման 30-օրյա պլան','Ե՞րբ է ծնվել Կրիշտիանու Ռոնալդուն','Նկարիր ջրաներկով աստղագնաց կատու']},
+  ex:['Կազմիր բջջային հավելվածի թողարկման 30-օրյա պլան','Ե՞րբ է ծնվել Կրիշտիանու Ռոնալդուն','Նկարիր 3D ռենդեր ոճով տիեզերագնաց կատու']},
  en:{title:'Enter a task',sub:'A new chat is ready. Past chats are saved in the menu.',ph:'Describe your task…',
   newChat:'+ New chat',histSec:'Saved chats',noChats:'No saved chats yet',
   footLabel:'Language & time',copy:'Copy',copied:'Copied',
-  ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in watercolor']}
+  ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in 3D render style']}
 };
 let models=[],sessions=[],activeId=null,busy=false,pass=localStorage.pass||'';
 let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1,"lang":"ru"}');
@@ -700,4 +735,3 @@ applyLangUI();
 api('/api/models').then(ms=>{models=ms}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
-"""
