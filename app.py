@@ -182,7 +182,7 @@ def post(url, headers, body):
             **headers,
         },
     )
-    with urllib.request.urlopen(req, timeout=240) as r:
+    with urllib.request.urlopen(req, timeout=45) as r:
         return json.load(r)
 
 
@@ -218,6 +218,7 @@ def gen_image(m, prompt):
 
 
 JOBS = {}
+JOBS_LOCK = threading.Lock()
 
 QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity")
 DEAD = {}
@@ -226,6 +227,23 @@ DEAD_FOR = int(os.environ.get("DEAD_FOR", "120"))
 
 class Soft(Exception):
     """Лимит закончился или сервис временно недоступен: можно тихо подменить модель."""
+
+
+def is_cancelled(job):
+    return bool(job and job.get("cancel"))
+
+
+def is_obvious_simple(task: str) -> bool:
+    s = (task or "").strip()
+    if len(s) <= 85 and "\n" not in s:
+        low = s.lower()
+        if any(low.startswith(p) for p in (
+            "когда ", "кто ", "где ", "сколько ", "что такое ", "кто такой ",
+            "переведи ", "when ", "who ", "where ", "how many ", "what is ",
+            "երբ ", "ո՞վ ", "որտե՞ղ ", "քանի՞ "
+        )):
+            return True
+    return False
 
 
 def ask_checked(m, system, prompt, lang="ru"):
@@ -257,12 +275,16 @@ def fallbacks(m):
     )
 
 
-def safe(m, system, prompt, lang="ru"):
+def safe(m, system, prompt, lang="ru", job=None):
     for c in [m] + fallbacks(m):
+        if is_cancelled(job):
+            return "(отменено)", None
         if time.time() - DEAD.get(c["name"], 0) < DEAD_FOR:
             continue
         try:
             out = ask_checked(c, system, prompt, lang).strip()
+            if is_cancelled(job):
+                return "(отменено)", None
             if c is not m:
                 print("[замена] %s -> %s" % (m["name"], c["name"]), flush=True)
             return out, c["name"] if c is not m else None
@@ -282,6 +304,10 @@ def mkbase(history, task, lang="ru"):
 
 
 def make_images(job, task, names, lang="ru"):
+    if is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        job["done"] = True
+        return
     models = [m for m in load() if m["name"] in names and has_key(m) and m.get("kind") == "image"]
     if not models:
         job["final"] = "Генератор картинок не подключён."
@@ -290,13 +316,21 @@ def make_images(job, task, names, lang="ru"):
     texts = [x for x in load() if has_key(x) and x.get("kind", "text") == "text"]
     enh = next((x for x in texts if "Groq" in x["name"] or "Flash" in x["name"]), None) or (texts[0] if texts else None)
     prompt = task
-    if enh:
+    if enh and not is_cancelled(job):
         t = safe(enh, "Преврати запрос в один подробный промпт для генератора изображений на английском "
-                      "(сюжет, стиль, свет, композиция). Верни только промпт.", task, lang)[0]
-        if t and not t.startswith("[ошибка"):
+                      "(сюжет, стиль, свет, композиция). Верни только промпт.", task, lang, job)[0]
+        if t and not t.startswith("[ошибка") and t != "(отменено)":
             prompt = t
+    if is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        job["done"] = True
+        return
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang)[0]), models))
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job)[0]), models))
+    if is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        job["done"] = True
+        return
     job["images"] = [{"who": m["name"], "url": t} if t.startswith("http") else {"who": m["name"], "error": t}
                      for m, t in res]
     job["final"] = "" if any(x.get("url") for x in job["images"]) else "Не удалось создать картинки."
@@ -329,13 +363,27 @@ def pick(models, prefs):
 def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru"):
     code = norm_lang(lang)
     try:
+        if is_cancelled(job):
+            job["final"] = "Запрос отменён."
+            job["done"] = True
+            return
         allm = load()
         keyed = [m for m in allm if has_key(m) and m.get("kind", "text") == "text"]
         imgs = [m["name"] for m in allm if has_key(m) and m.get("kind") == "image"]
         fm = next((m for m in keyed if m["name"] == fast), None) or pick(keyed, FAST_PREF)
-        if mode == "auto" and fm:
-            v = safe(fm, CLASSIFY, task, code)[0].upper()
-            mode = "image" if "IMAGE" in v else "council" if "COMPLEX" in v else "fast"
+        if mode == "auto":
+            low = (task or "").lower()
+            if any(w in low for w in ("нарисуй", "сгенерируй", "3d-рендер", "3d рендер", "картинк", "арт", "draw ", "generate ")):
+                mode = "image"
+            elif is_obvious_simple(task) and fm:
+                mode = "fast"
+            elif fm:
+                v = safe(fm, CLASSIFY, task, code, job)[0].upper()
+                if is_cancelled(job):
+                    job["final"] = "Запрос отменён."
+                    job["done"] = True
+                    return
+                mode = "image" if "IMAGE" in v else "council" if "COMPLEX" in v else "fast"
         if mode == "image":
             return make_images(job, task, names or imgs[:3], code)
         if not keyed:
@@ -343,7 +391,8 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
             job["done"] = True
             return
         if mode == "fast" and fm:
-            job["final"] = safe(fm, "Отвечай точно и кратко.", mkbase(history, task, code), code)[0]
+            ans = safe(fm, "Отвечай точно и кратко.", mkbase(history, task, code), code, job)[0]
+            job["final"] = "Запрос отменён." if is_cancelled(job) else ans
             job["done"] = True
             return
         part = names or [m["name"] for m in keyed[:COUNCIL_MAX]]
@@ -364,13 +413,17 @@ def council(job, task, history, names, editor, rounds, lang="ru"):
     answers = {}
     ev.append({"who": "Комната", "text": "Раунд 1: каждая модель отвечает самостоятельно"})
     with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code)), models))
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job)), models))
+    if is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        job["done"] = True
+        return
     for m, (t, via) in res:
         ev.append({"who": m["name"], "text": t, "via": via})
         if not t.startswith("[ошибка"):
             answers[m["name"]] = t
     for r in range(2, rounds + 1):
-        if len(answers) < 2:
+        if is_cancelled(job) or len(answers) < 2:
             break
         ev.append({"who": "Комната", "text": "Раунд %d: критика и улучшение" % r})
         alive = [m for m in models if m["name"] in answers]
@@ -378,11 +431,17 @@ def council(job, task, history, names, editor, rounds, lang="ru"):
         sys2 = (f"Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
                 f"и напиши улучшенный ответ на {lang_name} языке. Сначала одна строка 'Критика:' затем 'Ответ:'.")
         with ThreadPoolExecutor(min(8, len(alive))) as ex:
-            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, code)), alive))
+            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, code, job)), alive))
+        if is_cancelled(job):
+            break
         for m, (t, via) in res:
             ev.append({"who": m["name"], "text": t, "via": via})
             if not t.startswith("[ошибка"):
                 answers[m["name"]] = t
+    if is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        job["done"] = True
+        return
     ed = next((m for m in models if m["name"] == editor), None) or (models[0] if models else None)
     if not ed or not answers:
         job["final"] = "Нет ответов: проверьте API-ключи и id моделей (см. комнату обсуждения)."
@@ -391,7 +450,7 @@ def council(job, task, history, names, editor, rounds, lang="ru"):
         board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
         job["final"] = safe(ed, f"Ты главный редактор совета ИИ. Собери из ответов один лучший итог на {lang_name} языке, "
                                 "без упоминания совета и моделей. Исправь ошибки.",
-                            base + "\n\nМатериалы:\n" + board, code)[0]
+                            base + "\n\nМатериалы:\n" + board, code, job)[0]
     job["done"] = True
 
 
@@ -443,11 +502,21 @@ class H(BaseHTTPRequestHandler):
         d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/ask":
             jid = uuid.uuid4().hex
-            JOBS[jid] = job = {"events": [], "done": False}
+            with JOBS_LOCK:
+                JOBS[jid] = job = {"events": [], "done": False, "cancel": False}
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
                                                d.get("editor"), int(d.get("rounds") or os.environ.get("ROUNDS", "1")),
                                                d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru")), daemon=True).start()
             return self.send({"id": jid})
+        if self.path == "/api/cancel":
+            jid = d.get("id", "")
+            with JOBS_LOCK:
+                if jid in JOBS:
+                    JOBS[jid]["cancel"] = True
+                    JOBS[jid]["done"] = True
+                    if not JOBS[jid].get("final"):
+                        JOBS[jid]["final"] = "Запрос отменён."
+            return self.send({"ok": True})
         self.send("not found", 404, "text/plain")
 
 
@@ -548,6 +617,7 @@ form{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;padding-bottom:
 textarea{flex:1;resize:none;max-height:40vh;padding:12px 14px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none}
 textarea:focus{border-color:var(--ac)}
 #b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:20px;flex-shrink:0}
+#b.cancel{background:var(--er);font-size:15px}
 #b:disabled{opacity:.4}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:10px 0}.grid figure{margin:0}.grid img{width:100%;border-radius:10px;display:block;background:var(--ln);min-height:90px}.grid figcaption{font-size:12px;color:var(--mu)}.scrim{display:none}
 @media(max-width:820px){
@@ -581,7 +651,7 @@ textarea:focus{border-color:var(--ac)}
   <button data-lang="hy" onclick="setLang('hy')">Հայերեն (Армения · +1 от МСК)</button>
   <button data-lang="en" onclick="setLang('en')">English (UTC+0)</button>
  </div>
- <form id="f"><div class="cw"><textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea><button id="b" aria-label="Отправить">↑</button></div></form>
+ <form id="f"><div class="cw"><textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea><button type="submit" id="b" aria-label="Отправить">↑</button></div></form>
 </main>
 <script>
 const $=s=>document.querySelector(s);
@@ -608,7 +678,7 @@ const I18N={
   footLabel:'Language & time',copy:'Copy',copied:'Copied',
   ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in 3D render style']}
 };
-let models=[],sessions=[],activeId=null,busy=false,pass=localStorage.pass||'';
+let models=[],sessions=[],activeId=null,busy=false,activeJobId=null,pollTimer=null,pass=localStorage.pass||'';
 let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1,"lang":"ru"}');
 if(!cfg.lang)cfg.lang='ru';
 function loadSessions(){
@@ -636,6 +706,28 @@ function ensureActiveSession(firstUserText){
  }
  return cur;
 }
+function setBusy(v){
+ busy=v;
+ $('#b').textContent=v?'■':'↑';
+ $('#b').classList.toggle('cancel',v);
+ $('#b').setAttribute('aria-label',v?'Отменить':'Отправить');
+ $('#b').disabled=false;
+}
+async function cancelRequest(){
+ if(!busy)return;
+ if(pollTimer){clearTimeout(pollTimer);pollTimer=null}
+ const jid=activeJobId;
+ activeJobId=null;
+ if(jid){try{await api('/api/cancel',{id:jid})}catch(e){}}
+ const cur=sessions.find(s=>s.id===activeId);
+ const last=cur&&cur.messages&&cur.messages[cur.messages.length-1];
+ if(last&&last.role==='assistant'&&!last.done){
+  last.done=true;last.open=false;last.text=last.text||'Запрос отменён.';
+  saveSessions();
+ }
+ setBusy(false);renderHistory();render(1);
+}
+$('#b').onclick=e=>{if(busy){e.preventDefault();cancelRequest()}};
 const col=n=>'hsl('+((Math.max(0,models.findIndex(m=>m.name==n))*47)%360)+',62%,52%)';
 const tr=()=>I18N[cfg.lang]||I18N.ru;
 function applyLangUI(){
@@ -712,19 +804,30 @@ function offline(task){
  chat.push({role:'user',text:task},{role:'assistant',room:[],names:[],done:true,text:a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.'});
  saveSessions();renderHistory();render(1);
 }
-$('#f').onsubmit=async e=>{e.preventDefault();const task=T.value.trim();if(!task||busy)return;
+$('#f').onsubmit=async e=>{e.preventDefault();
+ if(busy){cancelRequest();return}
+ const task=T.value.trim();if(!task)return;
  if(!navigator.onLine){offline(task);return}
- busy=true;$('#b').disabled=true;T.value='';T.style.height='auto';
+ setBusy(true);T.value='';T.style.height='auto';
  const cur=ensureActiveSession(task),chat=cur.messages;
  const hist=chat.filter(m=>m.role=='user'||m.done).map(m=>({role:m.role,text:m.text||''})).filter(m=>m.text);
  chat.push({role:'user',text:task});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',mode:'auto'};chat.push(m);
  saveSessions();renderHistory();render(1);
- try{const {id}=await api('/api/ask',{task,history:hist,mode:'auto',lang:cfg.lang});let n=0;
-  while(true){await new Promise(r=>setTimeout(r,1500));const d=await api('/api/job?id='+id+'&since='+n);
+ try{const {id}=await api('/api/ask',{task,history:hist,mode:'auto',lang:cfg.lang});
+  activeJobId=id;let n=0;
+  while(busy&&activeJobId===id){
+   await new Promise(r=>{pollTimer=setTimeout(r,700)});
+   if(!busy||activeJobId!==id)break;
+   const d=await api('/api/job?id='+id+'&since='+n);
+   if(!busy||activeJobId!==id)break;
    m.room.push(...d.events);n+=d.events.length;if(d.names&&d.names.length)m.names=d.names;
-   if(d.done){m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;if(m.text&&!/^(Ошибка|Не подключено|\[ошибка)/.test(m.text))remember(task,m.text)}render();if(d.done)break}
- }catch(x){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true}
- saveSessions();busy=false;$('#b').disabled=false;renderHistory();render(1)};
+   if(d.done){m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|\[ошибка)/.test(m.text))remember(task,m.text)}
+   render();if(d.done)break
+  }
+ }catch(x){if(busy){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true}}
+ if(pollTimer){clearTimeout(pollTimer);pollTimer=null}
+ activeJobId=null;
+ saveSessions();setBusy(false);renderHistory();render(1)};
 sessions.forEach(s=>{
  (s.messages||[]).forEach(m=>{if(m.role=='assistant'&&!m.done){m.done=true;m.text=m.text||'(прервано)'}})
 });
@@ -734,4 +837,3 @@ applyLangUI();
 api('/api/models').then(ms=>{models=ms}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
-"""
