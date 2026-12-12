@@ -3,7 +3,7 @@
 а в основной чат приходит только итоговый ответ.
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
 """
-import json, os, threading, time, uuid, urllib.error, urllib.request, urllib.parse
+import json, os, re, threading, time, uuid, urllib.error, urllib.request, urllib.parse
 from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
@@ -38,13 +38,36 @@ LANG_CONFIG = {
     },
 }
 
+PROFANITY_PATTERNS = [
+    r"\bху[йяеёюи]",
+    r"\bп[ие]зд",
+    r"\b[её]б[аоуиыеёлн]",
+    r"\bбл[яе]т?",
+    r"\bмуд[аоак]",
+    r"\bпид[оае]р",
+    r"\bшлюх",
+    r"\bсучк",
+    r"\bfuck",
+    r"\bshit",
+    r"\bbitch",
+    r"\basshole",
+    r"\bbastard",
+]
+PROFANITY_RE = re.compile("|".join(PROFANITY_PATTERNS), re.IGNORECASE | re.UNICODE)
+
+
+def has_profanity(text: str) -> bool:
+    cleaned = re.sub(r"[^a-zа-яё0-9\s]+", " ", (text or "").lower(), flags=re.UNICODE)
+    collapsed = re.sub(r"(.)\1{2,}", r"\1\1", cleaned)
+    return bool(PROFANITY_RE.search(cleaned) or PROFANITY_RE.search(collapsed))
+
 
 def norm_lang(lang: str) -> str:
     code = (lang or "ru").strip().lower()
     return code if code in LANG_CONFIG else "ru"
 
 
-def now_context(lang: str = "ru") -> str:
+def now_context(lang: str = "ru", user_name: str = "") -> str:
     code = norm_lang(lang)
     cfg = LANG_CONFIG[code]
     now = datetime.now(timezone.utc) + timedelta(hours=cfg["offset_hours"])
@@ -56,14 +79,15 @@ def now_context(lang: str = "ru") -> str:
         date_str = f"{mo} {now.day}, {now.year} ({wd})"
     else:
         date_str = f"{now.day} {mo} {now.year} г. ({wd})"
+    who = f" Имя собеседника: {user_name.strip()}. Обращайся к нему по имени естественно." if (user_name or "").strip() else ""
     return (
         f"Текущая дата и время ({cfg['tz_label']}): {date_str}, {now.strftime('%H:%M')}. "
-        f"Отвечай на {cfg['lang_name']} языке."
+        f"Отвечай на {cfg['lang_name']} языке.{who}"
     )
 
 
-def with_now(system: str, lang: str = "ru") -> str:
-    nc = now_context(lang)
+def with_now(system: str, lang: str = "ru", user_name: str = "") -> str:
+    nc = now_context(lang, user_name)
     return f"{nc}\n{system}".strip() if system else nc
 
 
@@ -184,8 +208,8 @@ def post(url, headers, body):
         return json.load(r)
 
 
-def ask(m, system, prompt, lang="ru", max_tokens=1000):
-    sys_full = with_now(system, lang)
+def ask(m, system, prompt, lang="ru", max_tokens=1000, user_name=""):
+    sys_full = with_now(system, lang, user_name)
     p, key = m["provider"], os.environ.get(KEYS.get(m["provider"], ""), "")
     if p == "anthropic":
         d = post("https://api.anthropic.com/v1/messages",
@@ -258,11 +282,11 @@ def classify_local(task: str, has_attachments: bool = False) -> str:
     return "fast"
 
 
-def ask_checked(m, system, prompt, lang="ru", max_tokens=1000):
+def ask_checked(m, system, prompt, lang="ru", max_tokens=1000, user_name=""):
     try:
         if m.get("kind") == "image":
             return gen_image(m, prompt)
-        return ask(m, system, prompt, lang, max_tokens=max_tokens)
+        return ask(m, system, prompt, lang, max_tokens=max_tokens, user_name=user_name)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")[:300].lower()
         if e.code == 404 or "model_not_found" in body or "no longer available" in body:
@@ -289,7 +313,7 @@ def fallbacks(m):
     )[:2]
 
 
-def safe(m, system, prompt, lang="ru", job=None, max_tokens=1000, allow_fallback=True):
+def safe(m, system, prompt, lang="ru", job=None, max_tokens=1000, allow_fallback=True, user_name=""):
     candidates = ([m] + fallbacks(m)) if allow_fallback else [m]
     for c in candidates:
         if is_cancelled(job):
@@ -297,7 +321,7 @@ def safe(m, system, prompt, lang="ru", job=None, max_tokens=1000, allow_fallback
         if c is not m and is_dead(c):
             continue
         try:
-            out = ask_checked(c, system, prompt, lang, max_tokens=max_tokens).strip()
+            out = ask_checked(c, system, prompt, lang, max_tokens=max_tokens, user_name=user_name).strip()
             if is_cancelled(job):
                 return "(отменено)", None
             if c is not m:
@@ -330,15 +354,15 @@ def format_attachments(attachments):
     return "\n\n".join(blocks)
 
 
-def mkbase(history, task, lang="ru", attachments=None):
+def mkbase(history, task, lang="ru", attachments=None, user_name=""):
     recent = history[-2:]
     ctx = "\n".join("%s: %s" % (h["role"], (h["text"] or "")[:280]) for h in recent)
     att_txt = format_attachments(attachments)
     att_sec = f"\n\nПрикреплённые материалы:\n{att_txt}" if att_txt else ""
-    return f"{now_context(lang)}\nКонтекст:\n%s\n\nЗадача: %s%s" % (ctx or "(нет)", task, att_sec)
+    return f"{now_context(lang, user_name)}\nКонтекст:\n%s\n\nЗадача: %s%s" % (ctx or "(нет)", task, att_sec)
 
 
-def make_images(job, task, names, lang="ru"):
+def make_images(job, task, names, lang="ru", user_name=""):
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -360,6 +384,7 @@ def make_images(job, task, names, lang="ru"):
             job,
             max_tokens=140,
             allow_fallback=False,
+            user_name=user_name,
         )[0]
         if t and not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты") and t != "(отменено)":
             prompt = t
@@ -369,7 +394,7 @@ def make_images(job, task, names, lang="ru"):
         return
     selected = models[:1]
     with ThreadPoolExecutor(1) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=False)[0]), selected))
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=False, user_name=user_name)[0]), selected))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -401,10 +426,15 @@ def pick_live(models, prefs):
     return next((m for p in prefs for m in pool if m["name"] == p), None) or (pool[0] if pool else None)
 
 
-def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None):
+def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None, user_name=""):
     code = norm_lang(lang)
     atts = attachments or []
+    uname = (user_name or "").strip()[:40]
     try:
+        if has_profanity(task) or has_profanity(uname):
+            job["final"] = "Сообщение или имя содержат недопустимую лексику. Пожалуйста, переформулируйте без мата."
+            job["done"] = True
+            return
         if is_cancelled(job):
             job["final"] = "Запрос отменён."
             job["done"] = True
@@ -416,7 +446,7 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         if mode == "auto":
             mode = classify_local(task, bool(atts))
         if mode == "image":
-            return make_images(job, task, names or imgs[:1], code)
+            return make_images(job, task, names or imgs[:1], code, user_name=uname)
         if not keyed:
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
             job["done"] = True
@@ -425,10 +455,11 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
             ans = safe(
                 fm,
                 "Отвечай точно, кратко и по делу. Пиши чистым читаемым текстом без LaTeX-команд (не используй \\(, \\), \\[, \\], \\frac, фигурные скобки). Формулы пиши просто, например: V = W / q, м³.",
-                mkbase(history, task, code, atts),
+                mkbase(history, task, code, atts, uname),
                 code,
                 job,
                 max_tokens=500,
+                user_name=uname,
             )[0]
             job["final"] = "Запрос отменён." if is_cancelled(job) else ans
             job["done"] = True
@@ -436,13 +467,13 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         live_keyed = [m for m in keyed if not is_dead(m)] or keyed
         part = names or [m["name"] for m in live_keyed[:COUNCIL_MAX]]
         ed_model = next((m for m in keyed if m["name"] == editor), None) or pick_live(keyed, EDITOR_PREF)
-        council(job, task, history, part, ed_model["name"] if ed_model else None, 1, code, atts)
+        council(job, task, history, part, ed_model["name"] if ed_model else None, 1, code, atts, user_name=uname)
     except Exception as e:
         job["final"] = "Ошибка: %s" % str(e)[:200]
         job["done"] = True
 
 
-def council(job, task, history, names, editor, rounds, lang="ru", attachments=None):
+def council(job, task, history, names, editor, rounds, lang="ru", attachments=None, user_name=""):
     code = norm_lang(lang)
     lang_name = LANG_CONFIG[code]["lang_name"]
     ev = job["events"]
@@ -450,7 +481,7 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
     if not models:
         models = [m for m in load() if m["name"] in names and has_key(m)][:COUNCIL_MAX]
     job["names"] = [m["name"] for m in models]
-    base = mkbase(history, task, code, attachments)
+    base = mkbase(history, task, code, attachments, user_name)
     sys1 = (
         f"Ты участник совета ИИ. Дай точный и полезный ответ на {lang_name} языке. "
         f"Кратко, без воды и без LaTeX-команд (не используй \\(, \\), \\[, \\], \\frac, фигурные скобки; формулы пиши простым текстом)."
@@ -458,7 +489,7 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
     answers = {}
     ev.append({"who": "Комната", "text": "Совет: участники готовят ответы"})
     with ThreadPoolExecutor(min(2, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850, allow_fallback=False)), models))
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850, allow_fallback=False, user_name=user_name)), models))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -489,6 +520,7 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
             job,
             max_tokens=1500,
             allow_fallback=False,
+            user_name=user_name,
         )[0]
     job["done"] = True
 
@@ -524,6 +556,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(SW, ctype="application/javascript")
         if u.path in ("/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"):
             return self.send(icon_png({"/icon-192.png": 192, "/icon-512.png": 512}.get(u.path, 180)), ctype="image/png")
+        if u.path == "/api/auth-status":
+            return self.send({"required": bool(os.environ.get("ACCESS_PASSWORD")), "ok": self.authed()})
         if not self.authed():
             return self.send({"error": "auth"}, 401)
         if u.path == "/api/models":
@@ -536,9 +570,15 @@ class H(BaseHTTPRequestHandler):
         self.send("not found", 404, "text/plain")
 
     def do_POST(self):
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/auth":
+            pw = os.environ.get("ACCESS_PASSWORD", "")
+            provided = str(d.get("pass") or "")
+            if not pw or provided == pw:
+                return self.send({"ok": True})
+            return self.send({"ok": False, "error": "Неверный ключ доступа"}, 401)
         if not self.authed():
             return self.send({"error": "auth"}, 401)
-        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/ask":
             jid = uuid.uuid4().hex
             with JOBS_LOCK:
@@ -546,7 +586,7 @@ class H(BaseHTTPRequestHandler):
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
                                                d.get("editor"), int(d.get("rounds") or os.environ.get("ROUNDS", "1")),
                                                d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru"),
-                                               d.get("attachments", [])), daemon=True).start()
+                                               d.get("attachments", []), d.get("user_name", "")), daemon=True).start()
             return self.send({"id": jid})
         if self.path == "/api/cancel":
             jid = d.get("id", "")
@@ -597,6 +637,16 @@ e.respondWith(fetch(e.request).then(r=>{const c=r.clone();caches.open(C).then(x=
 ICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="22" fill="#3b4cca"/>'
         '<circle cx="50" cy="30" r="11" fill="#fff"/><circle cx="29" cy="66" r="11" fill="#9fb0ff"/><circle cx="71" cy="66" r="11" fill="#7fe0d6"/></svg>')
 
+LOGO_CENTER_SVG = (
+    '<svg class="center-logo-svg" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+    '<defs><linearGradient id="synGrad" x1="12" y1="12" x2="108" y2="108" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#3b4cca"/><stop offset="55%" stop-color="#18a0a0"/><stop offset="100%" stop-color="#c14fd0"/></linearGradient></defs>'
+    '<rect x="10" y="10" width="100" height="100" rx="28" fill="url(#synGrad)" fill-opacity=".14" stroke="url(#synGrad)" stroke-width="2.5"/>'
+    '<circle cx="60" cy="36" r="11" fill="#3b4cca"/><circle cx="36" cy="76" r="11" fill="#18a0a0"/><circle cx="84" cy="76" r="11" fill="#c14fd0"/>'
+    '<path d="M60 47L42 66M60 47L78 66M47 76H73" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".65"/>'
+    '</svg>'
+)
+
 PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#3b4cca"><meta name="apple-mobile-web-app-capable" content="yes">
@@ -608,12 +658,25 @@ PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;margin:0}
 body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-button{font:inherit;color:inherit;cursor:pointer}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
 .ico{width:20px;height:20px;display:block;flex-shrink:0}
+.gate{position:fixed;inset:0;z-index:80;background:var(--bg);display:none;align-items:center;justify-content:center;padding:20px}
+.gate.open{display:flex}
+.gate-card{width:100%;max-width:420px;background:var(--pn);border:1px solid var(--ln);border-radius:22px;padding:26px;box-shadow:0 16px 40px rgba(0,0,0,.14);display:flex;flex-direction:column;gap:14px;text-align:center}
+.gate-card h1{margin:0;font-size:22px}
+.gate-card p{margin:0;color:var(--mu);font-size:14px}
+.gate-input{width:100%;padding:12px 14px;border:1px solid var(--ln);border-radius:14px;background:var(--bg);font-size:16px;outline:none}
+.gate-input:focus{border-color:var(--ac)}
+.gate-btn{width:100%;padding:12px 16px;border:0;border-radius:14px;background:var(--ac);color:#fff;font-weight:600;font-size:15px}
+.gate-err{color:var(--er);font-size:13px;min-height:18px}
 .drawer{width:300px;flex-shrink:0;background:var(--pn);border-right:1px solid var(--ln);display:flex;flex-direction:column;padding:16px;gap:14px;overflow-y:auto;padding-top:max(16px,env(safe-area-inset-top));padding-bottom:max(16px,env(safe-area-inset-bottom))}
 .drawer-top{display:flex;flex-direction:column;gap:14px;flex:1;min-height:0}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px}
 .brand i{width:28px;height:28px;border-radius:9px;background:conic-gradient(from 200deg,#3b4cca,#18a0a0,#c14fd0,#3b4cca)}
+.user-badge{font-size:13px;color:var(--mu);background:var(--bg);border:1px solid var(--ln);border-radius:12px;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.user-badge b{color:var(--tx);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.link-mini{border:0;background:none;color:var(--ac);font-size:12px;padding:0;flex-shrink:0}
 .sec{font-size:13px;color:var(--mu);margin-bottom:8px}
 .hist-list{display:flex;flex-direction:column;gap:6px;overflow-y:auto;max-height:52vh}
 .hitem{width:100%;text-align:left;padding:10px 12px;border:1px solid var(--ln);border-radius:12px;background:var(--bg);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -631,8 +694,12 @@ button{font:inherit;color:inherit;cursor:pointer}
 main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
 header{display:none;align-items:center;gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--pn);border-bottom:1px solid var(--ln)}
 header b{flex:1}header button{background:none;border:0;padding:4px 8px;display:flex;align-items:center;justify-content:center}
-#log{flex:1;overflow-y:auto;padding:20px 14px;-webkit-overflow-scrolling:touch}
-.col{max-width:780px;margin:0 auto}
+#log{flex:1;overflow-y:auto;padding:20px 14px;-webkit-overflow-scrolling:touch;position:relative}
+.chat-watermark{position:fixed;left:calc(50% + 150px);top:50%;transform:translate(-50%,-50%);pointer-events:none;opacity:.07;z-index:0}
+@media(max-width:820px){.chat-watermark{left:50%}}
+.center-logo-svg{width:96px;height:96px}
+.empty .center-logo-svg{width:84px;height:84px;margin:0 auto 10px;display:block}
+.col{max-width:780px;margin:0 auto;position:relative;z-index:1}
 .u{background:var(--ac);color:#fff;padding:10px 14px;border-radius:18px 18px 4px 18px;margin:18px 0 12px auto;width:fit-content;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere}
 .u-atts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .u-chip{display:inline-flex;align-items:center;gap:6px;background:rgba(255,255,255,.16);padding:4px 9px;border-radius:10px;font-size:12px}
@@ -657,9 +724,9 @@ header b{flex:1}header button{background:none;border:0;padding:4px 8px;display:f
 .ev .b{white-space:pre-wrap;overflow-wrap:anywhere;max-height:5.2em;overflow:hidden;color:var(--mu);cursor:pointer}
 .ev.x .b{max-height:none;color:var(--tx)}
 .ev.st{color:var(--mu);font-style:italic;background:var(--bg)}
-.empty{text-align:center;margin-top:12vh}.empty h2{margin:0 0 6px}.empty p{color:var(--mu);margin:0 0 20px}
+.empty{text-align:center;margin-top:10vh}.empty h2{margin:0 0 6px}.empty p{color:var(--mu);margin:0 0 20px}
 .ex{display:block;width:100%;max-width:420px;margin:8px auto;padding:12px;border:1px solid var(--ln);background:var(--pn);border-radius:12px;text-align:left}
-.composer-wrap{padding:8px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);position:relative}
+.composer-wrap{padding:8px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);position:relative;z-index:2}
 .cw{max-width:780px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:8px;position:relative}
 .att-bar{display:none;flex-wrap:wrap;gap:8px;padding:6px 4px 2px}
 .att-bar.open{display:flex}
@@ -689,10 +756,32 @@ textarea:focus{border-color:var(--ac)}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
+<div id="keyGate" class="gate">
+ <form id="keyForm" class="gate-card">
+  <h1>Syntrating</h1>
+  <p>Введите ключ доступа, указанный в настройках доступа сервера.</p>
+  <input type="password" id="keyInput" class="gate-input" placeholder="Ключ доступа" autocomplete="current-password">
+  <button type="submit" class="gate-btn">Продолжить</button>
+  <div id="keyErr" class="gate-err"></div>
+ </form>
+</div>
+<div id="nameGate" class="gate">
+ <form id="nameForm" class="gate-card">
+  <h1>Как вас зовут?</h1>
+  <p>Напишите ваше имя — бот будет обращаться к вам по имени.</p>
+  <input type="text" id="nameInput" class="gate-input" placeholder="Ваше имя" maxlength="40" autocomplete="name">
+  <button type="submit" class="gate-btn">Войти в чат</button>
+  <div id="nameErr" class="gate-err"></div>
+ </form>
+</div>
 <div class="scrim" onclick="document.body.classList.remove('open')"></div>
 <aside class="drawer">
  <div class="drawer-top">
   <div class="brand"><i></i>Syntrating</div>
+  <div class="user-badge">
+   <span>Вы: <b id="userNameLabel">Гость</b></span>
+   <button type="button" class="link-mini" onclick="openNameScreen()">Изменить</button>
+  </div>
   <button class="btn" id="newBtn" onclick="startFreshChat()">+ Новый чат</button>
   <div style="min-height:0;flex:1">
    <div class="sec" id="histSec">Сохранённые чаты</div>
@@ -716,7 +805,10 @@ textarea:focus{border-color:var(--ac)}
    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
   </button>
  </header>
- <div id="log"><div class="col" id="col"></div></div>
+ <div id="log">
+  <div class="chat-watermark">""" + LOGO_CENTER_SVG + r"""</div>
+  <div class="col" id="col"></div>
+ </div>
  <div id="langPop" class="lang-pop">
   <button data-lang="ru" onclick="setLang('ru')">Русский (Москва · МСК)</button>
   <button data-lang="hy" onclick="setLang('hy')">Հայերեն (Армения · +1 от МСК)</button>
@@ -752,6 +844,11 @@ textarea:focus{border-color:var(--ac)}
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const BAD_RE=/\b(ху[йяеёюи]|п[ие]зд|[её]б[аоуиыеёлн]|бл[яе]т?|муд[аоак]|пид[оае]р|шлюх|сучк|fuck|shit|bitch|asshole|bastard)/i;
+function hasSwear(s){
+ const clean=String(s||'').toLowerCase().replace(/[^a-zа-яё0-9\s]+/gu,' ').replace(/(.)\1{2,}/g,'$1$1');
+ return BAD_RE.test(clean);
+}
 function cleanTex(s){
  return String(s||'')
   .replace(/\\\[([\s\S]*?)\\\]/g,(_,m)=>m.trim())
@@ -772,21 +869,28 @@ function md(s){s=esc(cleanTex(s));const k=[],bt=String.fromCharCode(96);
  s=s.replace(/^#{1,3} (.+)\n?/gm,'<h4>$1</h4>').replace(/^[-*] (.+)\n?/gm,'<li>$1</li>');
  s=s.replace(/(<li>[^\n]*?<\/li>)+/g,m=>'<ul>'+m+'</ul>');
  return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>'<pre><code>'+k[i]+'</code></pre>')}
+const CENTER_LOGO_HTML=`""" + LOGO_CENTER_SVG + r"""`;
 const I18N={
- ru:{title:'Задайте задачу',sub:'Новый чат открыт. Прошлые чаты сохранены в меню.',ph:'Опишите задачу…',
+ ru:{title:'Задайте задачу',sub:'Чат готов. Прошлые чаты сохранены в меню.',ph:'Опишите задачу…',
   newChat:'+ Новый чат',histSec:'Сохранённые чаты',noChats:'Пока нет сохранённых чатов',
   footLabel:'Язык и время',copy:'Копировать',copied:'Скопировано',
   addPhoto:'Добавить фото',addFile:'Добавить файл',
+  swearWarn:'Нельзя отправлять сообщения с матом. Напишите вежливо и по делу.',
+  nameSwear:'Имя не должно содержать мат.',
   ex:['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле 3D-рендера']},
- hy:{title:'Տվեք առաջադրանք',sub:'Նոր զրույցը բաց է։ Նախորդ զրույցները պահված են մենյուում։',ph:'Նկարագրեք առաջադրանքը…',
+ hy:{title:'Տվեք առաջադրանք',sub:'Զրույցը պատրաստ է։ Նախորդ զրույցները պահված են մենյուում։',ph:'Նկարագրեք առաջադրանքը…',
   newChat:'+ Նոր զրույց',histSec:'Պահպանված զրույցներ',noChats:'Պահպանված զրույցներ չկան',
   footLabel:'Լեզու և ժամ',copy:'Պատճենել',copied:'Պատճենված է',
   addPhoto:'Ավելացնել նկար',addFile:'Ավելացնել ֆայլ',
+  swearWarn:'Արգելվում է հայհոյանք պարունակող հաղորդագրություններ ուղարկել։',
+  nameSwear:'Անունը չի կարող պարունակել հայհոյանք։',
   ex:['Կազմիր բջջային հավելվածի թողարկման 30-օրյա պլան','Ե՞րբ է ծնվել Կրիշտիանու Ռոնալդուն','Նկարիր 3D ռենդեր ոճով տիեզերագնաց կատու']},
- en:{title:'Enter a task',sub:'A new chat is ready. Past chats are saved in the menu.',ph:'Describe your task…',
+ en:{title:'Enter a task',sub:'Chat is ready. Past chats are saved in the menu.',ph:'Describe your task…',
   newChat:'+ New chat',histSec:'Saved chats',noChats:'No saved chats yet',
   footLabel:'Language & time',copy:'Copy',copied:'Copied',
   addPhoto:'Add photo',addFile:'Add file',
+  swearWarn:'Profanity is not allowed in messages.',
+  nameSwear:'Name cannot contain profanity.',
   ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in 3D render style']}
 };
 const SEND_ICO='<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
@@ -794,8 +898,61 @@ const STOP_ICO='<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="current
 const FILE_ICO='<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
 const RM_ICO='<svg class="ico" style="width:16px;height:16px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
 let models=[],sessions=[],activeId=null,busy=false,activeJobId=null,pollTimer=null,typeTimer=null,pendingAtts=[],pass=localStorage.pass||'';
+let userName=(localStorage.userName||'').trim();
 let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1,"lang":"ru"}');
 if(!cfg.lang)cfg.lang='ru';
+function syncUserNameUI(){
+ $('#userNameLabel').textContent=userName||'Гость';
+}
+function openKeyScreen(){
+ $('#keyGate').classList.add('open');
+ $('#nameGate').classList.remove('open');
+ $('#keyErr').textContent='';
+ setTimeout(()=>$('#keyInput').focus(),40);
+}
+function openNameScreen(){
+ $('#keyGate').classList.remove('open');
+ $('#nameGate').classList.add('open');
+ $('#nameInput').value=userName||'';
+ $('#nameErr').textContent='';
+ document.body.classList.remove('open');
+ setTimeout(()=>$('#nameInput').focus(),40);
+}
+$('#keyForm').onsubmit=async e=>{
+ e.preventDefault();
+ const val=$('#keyInput').value.trim();
+ if(!val){$('#keyErr').textContent='Введите ключ доступа';return}
+ try{
+  const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pass:val})});
+  if(!r.ok){$('#keyErr').textContent='Неверный ключ доступа';return}
+  pass=val;
+  localStorage.pass=val;
+  $('#keyGate').classList.remove('open');
+  openNameScreen();
+ }catch(err){$('#keyErr').textContent='Ошибка проверки ключа'}
+};
+$('#nameForm').onsubmit=e=>{
+ e.preventDefault();
+ const val=$('#nameInput').value.trim().slice(0,40);
+ if(!val){$('#nameErr').textContent='Пожалуйста, напишите ваше имя';return}
+ if(hasSwear(val)){$('#nameErr').textContent=tr().nameSwear;return}
+ userName=val;
+ localStorage.userName=val;
+ syncUserNameUI();
+ $('#nameGate').classList.remove('open');
+ $('#nameErr').textContent='';
+ $('#t').focus();
+};
+async function initAccessFlow(){
+ syncUserNameUI();
+ try{
+  const st=await fetch('/api/auth-status',{headers:{'X-Pass':pass}}).then(r=>r.json());
+  if(st.required&&!st.ok){openKeyScreen();return}
+  if(!userName){openNameScreen();return}
+ }catch(e){
+  if(!userName){openNameScreen();return}
+ }
+}
 function loadSessions(){
  try{const raw=JSON.parse(localStorage.sessions||'[]');return Array.isArray(raw)?raw:[]}catch(e){return[]}
 }
@@ -943,7 +1100,7 @@ document.addEventListener('click',e=>{
 });
 async function api(p,body,retry=1){
  const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Pass':pass},body:body?JSON.stringify(body):undefined});
- if(r.status===401&&retry){const x=prompt('Пароль доступа (он напечатан в консоли сервера)');if(x===null)throw 0;pass=x;localStorage.pass=x;return api(p,body,0)}
+ if(r.status===401&&retry){openKeyScreen();throw 0}
  return r.json()}
 function renderHistory(){
  const d=tr();
@@ -970,7 +1127,7 @@ function startFreshChat(){
 function render(keep){
  const d=tr(),chat=currentMessages(),L=$('#log'),near=L.scrollHeight-L.scrollTop-L.clientHeight<140;
  let h='';
- if(!chat.length)h=`<div class="empty"><h2>${d.title}</h2><p>${d.sub}</p>
+ if(!chat.length)h=`<div class="empty">${CENTER_LOGO_HTML}<h2>${d.title}</h2><p>${d.sub}</p>
  ${d.ex.map(x=>`<button class="ex" data-ex="${x}">${x}</button>`).join('')}</div>`;
  chat.forEach((m,i)=>{
   if(m.role=='user'){
@@ -1023,9 +1180,17 @@ function offline(task,atts){
 }
 $('#f').onsubmit=async e=>{e.preventDefault();
  if(busy){cancelRequest();return}
+ if(!userName){openNameScreen();return}
  const task=T.value.trim();
  const atts=pendingAtts.slice();
  if(!task&&!atts.length)return;
+ if(hasSwear(task)||hasSwear(userName)){
+  const cur=ensureActiveSession(task||'Сообщение'),chat=cur.messages;
+  chat.push({role:'user',text:task,attachments:atts},{role:'assistant',room:[],names:[],done:true,text:tr().swearWarn,shown:0});
+  T.value='';T.style.height='auto';pendingAtts=[];renderAttachments();
+  saveSessions();renderHistory();render(1);animateMessageText(chat[chat.length-1]);
+  return;
+ }
  const effectiveTask=task||(atts.length?`Разбери прикреплённые материалы: ${atts.map(x=>x.name).join(', ')}`:'');
  if(!navigator.onLine){offline(effectiveTask,atts);return}
  stopTypeAnim(true);
@@ -1036,7 +1201,7 @@ $('#f').onsubmit=async e=>{e.preventDefault();
  chat.push({role:'user',text:task,attachments:atts});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',shown:0,mode:'auto'};chat.push(m);
  saveSessions();renderHistory();render(1);
  const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));
- try{const {id}=await api('/api/ask',{task:effectiveTask,history:hist,mode:'auto',lang:cfg.lang,attachments:apiAtts});
+ try{const {id}=await api('/api/ask',{task:effectiveTask,history:hist,mode:'auto',lang:cfg.lang,attachments:apiAtts,user_name:userName});
   activeJobId=id;let n=0;
   while(busy&&activeJobId===id){
    await new Promise(r=>{pollTimer=setTimeout(r,700)});
@@ -1046,7 +1211,7 @@ $('#f').onsubmit=async e=>{e.preventDefault();
    m.room.push(...d.events);n+=d.events.length;if(d.names&&d.names.length)m.names=d.names;
    if(d.done){
     m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;m.shown=0;
-    if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|\[ошибка)/.test(m.text))remember(effectiveTask,m.text);
+    if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\[ошибка)/.test(m.text))remember(effectiveTask,m.text);
     render();
     if(m.text)animateMessageText(m);
     break;
@@ -1063,6 +1228,7 @@ sessions.forEach(s=>{
 saveSessions();
 activeId=null;
 applyLangUI();
+initAccessFlow();
 api('/api/models').then(ms=>{models=ms}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
