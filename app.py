@@ -837,3 +837,4 @@ applyLangUI();
 api('/api/models').then(ms=>{models=ms}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
+"""
