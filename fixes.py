@@ -15,12 +15,16 @@ USAGE = {"day": "", "total": 0, "ips": {}}
 USAGE_LOCK = threading.Lock()
 TEST = {"running": False, "done": 0, "total": 0, "provider": ""}
 
-# ---------- распознавание просьбы нарисовать и профиль задачи ----------
+# ---------- распознавание просьбы нарисовать, офлайн-запоминания и профиля ----------
 IMG_RE = re.compile(
     r"\bнарису\w*"
     r"|\b(?:сгенерируй\w*|создай\w*|сделай\w*)\s+(?:\w+\s+){0,2}(?:картинк|изображени|фото|иллюстраци|логотип|аватар)\w*"
     r"|\b3d[- ]?рендер\w*|\bdraw\s+(?:me\s+)?(?:an?|the)\b"
     r"|\bgenerate\s+(?:an?\s+)?(?:image|picture|photo|logo)\b|նկարիր", re.I)
+MEMORIZE_RE = re.compile(
+    r"(?:запомн\w*|сохран\w*|выуч\w*|подготов\w*).*(?:офлайн|оффлайн|без\s+интернет|без\s+сет|контрольн|экзамен|шпаргалк)"
+    r"|^(?:запомни|сохрани)\s+(?:все\s+)?(?:вопросы|темы|билеты|ответы|материал)",
+    re.I | re.S)
 CODE_RE = re.compile(
     r"\b(?:код|python|javascript|typescript|html|css|sql|react|node|api|баг|ошибк\w*|скрипт|функци\w*|class |def |SELECT )\b",
     re.I)
@@ -109,6 +113,96 @@ function hasSwear(s){
 const SYS_RE=/^(Сообщение или имя содержат|Нельзя отправлять|Запрос отменён|Нет интернета|Не удалось связаться|Не подключено|Ошибка:|Сейчас лимиты|Дневной лимит|На сегодня общий лимит|Не удалось проанализировать|Не удалось прочитать фото|Фото сейчас)/;
 const ATT_DATA={};
 let chatSearch='';
+
+// --- Офлайн-база вопросов и ответов (сохраняется в localStorage) ---
+function loadOfflineDeck(){
+ try{const a=JSON.parse(localStorage.offlineDeck||'[]');return Array.isArray(a)?a:[]}catch(e){return[]}
+}
+function saveOfflineDeck(arr){
+ try{localStorage.offlineDeck=JSON.stringify(arr.slice(-300))}catch(e){}
+ updateOfflineBadge();
+}
+function updateOfflineBadge(){
+ const el=document.getElementById('offDeckCnt');
+ if(el)el.textContent=loadOfflineDeck().length;
+}
+function parseAndStoreDeck(text){
+ const lines=String(text||'').split(/\r?\n/);
+ const deck=loadOfflineDeck();
+ let curQ='',curA=[],added=0;
+ const flush=()=>{
+  const q=curQ.trim(),a=curA.join('\n').trim();
+  if(q&&a){
+   const idx=deck.findIndex(x=>x.q.toLowerCase()===q.toLowerCase());
+   if(idx>=0)deck[idx]={q,a,ts:Date.now()};
+   else deck.push({q,a,ts:Date.now()});
+   added++;
+  }
+  curQ='';curA=[];
+ };
+ for(const raw of lines){
+  const l=raw.trim();
+  const mq=l.match(/^(?:Q|В|Вопрос|Հարց)\s*[:\-]\s*(.+)$/i);
+  const ma=l.match(/^(?:A|О|Ответ|Պատասխան)\s*[:\-]\s*(.+)$/i);
+  if(mq){flush();curQ=mq[1];continue}
+  if(ma){curA.push(ma[1]);continue}
+  if(curQ&&l)curA.push(l);
+ }
+ flush();
+ if(added>0)saveOfflineDeck(deck);
+ return added;
+}
+function tokenize(s){
+ return String(s||'').toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu,' ').split(/\s+/).filter(w=>w.length>=2);
+}
+function searchOfflineAnswer(query){
+ const qTokens=tokenize(query);
+ const deck=loadOfflineDeck();
+ const scored=[];
+ for(const item of deck){
+  const hay=(item.q+' '+item.a).toLowerCase();
+  const qLow=item.q.toLowerCase();
+  let score=0;
+  for(const tok of qTokens){
+   if(qLow.includes(tok))score+=3;
+   else if(hay.includes(tok))score+=1;
+  }
+  if(score>0)scored.push({score,q:item.q,a:item.a});
+ }
+ scored.sort((a,b)=>b.score-a.score);
+ if(scored.length){
+  const top=scored.slice(0,2);
+  return top.map(x=>`**${x.q}**\n${x.a}`).join('\n\n---\n\n')+'\n\n_(ответ из офлайн-памяти без интернета)_';
+ }
+ // запасной поиск по всей сохранённой истории чатов
+ const histHits=[];
+ for(const s of sessions){
+  const msgs=s.messages||[];
+  for(let i=0;i<msgs.length;i++){
+   if(msgs[i].role==='user'){
+    const uLow=(msgs[i].text||'').toLowerCase();
+    let sc=0;
+    for(const tok of qTokens)if(uLow.includes(tok))sc+=2;
+    if(sc>0&&msgs[i+1]&&msgs[i+1].role==='assistant'&&msgs[i+1].text){
+     histHits.push({sc,q:msgs[i].text,a:msgs[i+1].text});
+    }
+   }
+  }
+ }
+ histHits.sort((a,b)=>b.sc-a.sc);
+ if(histHits.length){
+  return histHits[0].a+'\n\n_(найдено в сохранённой истории чатов без интернета)_';
+ }
+ return '';
+}
+function showOfflineDeckModal(){
+ const deck=loadOfflineDeck();
+ if(!deck.length)return alert('Офлайн-память пока пуста. Пока есть интернет, напишите: «Запомни для офлайна: ...» и список вопросов или конспект.');
+ const preview=deck.slice(-20).map((x,i)=>`${i+1}. ${x.q} — ${x.a.slice(0,80)}${x.a.length>80?'…':''}`).join('\n');
+ if(confirm(`В офлайн-памяти сохранено вопросов: ${deck.length}\n\nПоследние:\n${preview}\n\nНажмите «ОК», чтобы оставить базу, или «Отмена», если хотите очистить её.`))return;
+ if(confirm('Точно очистить всю офлайн-память?')){saveOfflineDeck([]);alert('Офлайн-память очищена')}
+}
+
 function shrinkImage(file){return new Promise((res,rej)=>{
  const u=URL.createObjectURL(file),im=new Image();
  im.onload=()=>{
@@ -254,16 +348,27 @@ def patch_page(page):
     page = _sub(page, "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
                 "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
                 "atts.forEach(x=>{delete ATT_DATA[x.id]});", "apiAtts")
-    # поиск и управление чатом
+    # поиск, управление чатом и кнопка офлайн-шпаргалки
     page = _sub(page, '<div id="hl" class="hist-list"></div>',
                 '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
                 '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
                 '<button type="button" onclick="exportCurrentChat()">Экспорт .md</button>'
-                '<button type="button" onclick="deleteCurrentChat()">Удалить</button></div>'
+                '<button type="button" onclick="deleteCurrentChat()">Удалить</button>'
+                '<button type="button" onclick="showOfflineDeckModal()">Офлайн-база (<span id="offDeckCnt">0</span>)</button></div>'
                 '<div id="hl" class="hist-list"></div>', "поиск и управление чатом")
     page = _sub(page, "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
                 "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
                 "фильтр поиска")
+    # умный офлайн-поиск по сохранённым вопросам + автосохранение пар Q:/A: из ответа
+    page = _sub(page,
+                "const a=memo()[nk(task)];\n const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';",
+                "const a=memo()[nk(task)]||searchOfflineAnswer(task);\n const txt=a?(a.includes('офлайн-памяти')||a.includes('истории чатов')?a:a+NOTE):'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете (или напишите «Запомни для офлайна: ...»), и потом он будет отвечать без сети.';",
+                "офлайн поиск")
+    page = _sub(page,
+                "if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text))remember(effectiveTask,m.text);",
+                "if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text)){remember(effectiveTask,m.text);const savedN=parseAndStoreDeck(m.text);if(savedN>0)m.text+='\\n\\n✔ Сохранено в офлайн-память вопросов: '+savedN;}",
+                "автосохранение офлайн-вопросов")
+    page = _sub(page, "applyLangUI();", "applyLangUI();updateOfflineBadge();", "счётчик офлайн-базы")
     # голосовой ввод внутри меню «+» с прозрачной иконкой
     page = _sub(page, '<span id="addFileLbl">Добавить файл</span>\n    </button>',
                 '<span id="addFileLbl">Добавить файл</span>\n    </button>'
@@ -285,6 +390,36 @@ def patch_admin_page(ap):
               "админка: кнопка проверки")
     ap = _sub(ap, "if(a=='m_seed')", "if(a=='m_test')return act({action:'models_test'});\n if(a=='m_seed')", "админка: обработчик")
     return ap
+
+
+# ---------- подготовка офлайн-базы вопросов (пока есть интернет) ----------
+def _memorize_answer(app, admin, job, task, history, atts, code, uname):
+    system = (
+        "Ты помогаешь подготовить офлайн-шпаргалку для ученика перед контрольной/экзаменом. "
+        "Разбери все вопросы, билеты, темы или приложенный текст/фото. "
+        "Для КАЖДОГО вопроса или темы выведи строго пару строк:\n"
+        "Вопрос: <краткая точная формулировка вопроса на том же языке, на котором задан вопрос>\n"
+        "Ответ: <чёткий, правильный, лаконичный ответ по фактам (даты, имена, события, определения), без воды>\n\n"
+        "Не используй markdown-таблицы и лишние вступления — только блоки «Вопрос: ...» и «Ответ: ...»."
+    )
+    if any(a.get("kind") == "image" and a.get("data") for a in atts):
+        return _vision_answer(app, admin, job, system + "\n\nЗапрос пользователя:\n" + task, history, atts, code, uname)
+    allm = app.load()
+    keyed = [m for m in allm if app.has_key(m) and m.get("kind", "text") == "text"]
+    if not keyed:
+        return "Не подключено ни одной модели."
+    ed = app.pick_live(keyed, getattr(app, "EDITOR_PREF", []))
+    out = app.safe(
+        ed,
+        system,
+        app.mkbase(history, task, code, atts, uname),
+        code,
+        job,
+        max_tokens=1800,
+        allow_fallback=True,
+        user_name=uname,
+    )[0]
+    return out
 
 
 # ---------- фото: чтение моделью Gemini с запасным вариантом через OpenRouter ----------
@@ -460,8 +595,24 @@ def apply(app, admin):
         job.setdefault("ts", time.time())
         atts = attachments or []
         app._current_profile = classify_profile(task, bool(atts))
+        code, uname = app.norm_lang(lang), (user_name or "").strip()[:40]
+
+        if MEMORIZE_RE.search(task or ""):
+            try:
+                with admin.LOCK:
+                    admin.STATS["asks"] += 1
+                admin._save()
+                if app.has_profanity(task) or app.has_profanity(uname):
+                    job["final"] = "Сообщение или имя содержат недопустимую лексику. Пожалуйста, переформулируйте без мата."
+                else:
+                    job["final"] = _memorize_answer(app, admin, job, task, history, atts, code, uname)
+            except Exception as e:
+                job["final"] = "Ошибка: %s" % str(e)[:200]
+            finally:
+                job["done"] = True
+            return
+
         if any(a.get("kind") == "image" for a in atts):
-            code, uname = app.norm_lang(lang), (user_name or "").strip()[:40]
             try:
                 with admin.LOCK:
                     admin.STATS["asks"] += 1
