@@ -14,10 +14,33 @@ DATA_FILE = os.environ.get("DATA_FILE", os.path.join(HERE, "data.json"))
 LOCK = threading.RLock()
 START = time.time()
 STATS = {"asks": 0}
+MODEL_METRICS = {}
 FAILS, RATE = {}, {}
 APP = None
 RAW_HAS_KEY = None
 DATA = {"users": [], "reports": [], "events": [], "disabled": []}
+
+
+def _rec_model(name, ok=None, status=None, switched=False):
+    if not name:
+        return
+    with LOCK:
+        m = MODEL_METRICS.setdefault(name, {"calls": 0, "ok": 0, "err": 0, "switches": 0, "last": "ожидание", "ts": 0})
+        if ok is True:
+            m["calls"] += 1
+            m["ok"] += 1
+            m["last"] = status or "OK"
+            m["ts"] = time.time()
+        elif ok is False:
+            m["calls"] += 1
+            m["err"] += 1
+            m["last"] = str(status or "ошибка")[:140]
+            m["ts"] = time.time()
+        elif status:
+            m["last"] = str(status)[:140]
+            m["ts"] = time.time()
+        if switched:
+            m["switches"] += 1
 
 
 # ---------- хранилище: файл или постоянная база Upstash Redis ----------
@@ -294,12 +317,20 @@ def snapshot():
         reports_copy = list(DATA["reports"])
         events_copy = list(DATA["events"])
         users_copy = list(DATA["users"])
+        metrics_snap = {k: dict(v) for k, v in MODEL_METRICS.items()}
+    dead_for = int(getattr(app, "DEAD_FOR", 120))
     for m in app.load():
-        left = int(getattr(app, "DEAD_FOR", 600) - (now - dead_snap.get(m["name"], 0)))
+        left = max(0, int(dead_for - (now - dead_snap.get(m["name"], 0))))
         if left > 0:
             cool.append({"name": m["name"], "left": left})
-        models.append({"name": m["name"], "provider": m["provider"], "id": m["id"], "kind": m.get("kind", "text"),
-                       "key": bool(RAW_HAS_KEY(m)), "disabled": m["name"] in disabled_snap})
+        mt = metrics_snap.get(m["name"], {})
+        models.append({
+            "name": m["name"], "provider": m["provider"], "id": m["id"], "kind": m.get("kind", "text"),
+            "key": bool(RAW_HAS_KEY(m)), "disabled": m["name"] in disabled_snap,
+            "dead": left > 0, "dead_left": left,
+            "calls": mt.get("calls", 0), "ok": mt.get("ok", 0), "err": mt.get("err", 0),
+            "switches": mt.get("switches", 0), "last_status": mt.get("last", "ожидание"),
+        })
     ev24 = [e for e in events_copy if now - e["ts"] < 86400]
     ov = {"asks": asks_count, "uptime": int(now - START),
           "reports_new": sum(1 for r in reports_copy if r["status"] == "new"),
@@ -367,6 +398,10 @@ def act(d):
             _write_models(models)
         elif a == "models_reset":
             _models_reset()
+        elif a == "models_seed_default":
+            _models_seed_default()
+        elif a == "cooldown_reset":
+            APP.DEAD.clear()
         elif a == "model_delete":
             models = [m for m in APP.load() if m["name"] != d.get("name")]
             _write_models(models)
@@ -387,6 +422,14 @@ def _write_models(models):
             _r("SET", PREFIX + "models", json.dumps(models, ensure_ascii=False))
         except Exception as e:
             _err(e)
+
+
+def _models_seed_default():
+    default_list = list(getattr(APP, "DEFAULT", [])) or list(getattr(APP, "FREE", []))
+    APP.DEAD.clear()
+    with open(ORIG_CFG, "w", encoding="utf-8") as f:
+        json.dump(default_list, f, ensure_ascii=False, indent=2)
+    _write_models(default_list)
 
 
 def _models_reset():
@@ -518,11 +561,15 @@ def install(app):
 
     def ask_checked(m, *a, **kw):
         try:
-            return orig_ac(m, *a, **kw)
+            res = orig_ac(m, *a, **kw)
+            _rec_model(m["name"], ok=True, status="OK")
+            return res
         except app.Soft as e:
+            _rec_model(m["name"], ok=False, status=str(e) or "лимит/пауза")
             log_event("limit", m["name"], e)
             raise
         except Exception as e:
+            _rec_model(m["name"], ok=False, status=str(e) or "ошибка")
             log_event("error", m["name"], e)
             raise
     app.ask_checked = ask_checked
@@ -531,8 +578,13 @@ def install(app):
 
     def safe(m, *a, **kw):
         out = orig_safe(m, *a, **kw)
-        if isinstance(out, tuple) and str(out[0]).startswith("Сейчас не удалось получить ответ"):
-            log_event("error", m["name"], "Все модели недоступны (лимиты или неверные ключи)")
+        if isinstance(out, tuple):
+            txt, via = out[0], out[1]
+            if via:
+                _rec_model(via, ok=True, status="OK (резерв)", switched=True)
+                _rec_model(m["name"], status=f"заменена на {via}", switched=True)
+            if str(txt).startswith("Сейчас не удалось получить ответ") or str(txt).startswith("Сейчас лимиты"):
+                log_event("error", m["name"], "Все модели недоступны (лимиты или неверные ключи)")
         return out
     app.safe = safe
 
@@ -569,18 +621,23 @@ def install(app):
 # ---------- страница админ-панели ----------
 ADMIN_PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex">
-<meta name="theme-color" content="#3b4cca"><title>Syntrating · Админ</title>
+<meta name="theme-color" content="#3b4cca">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<title>Syntrating · Админ</title>
 <style>
-:root{--bg:#f4f5f8;--pn:#fff;--tx:#151a26;--mu:#667085;--ln:#e3e6ec;--ac:#3b4cca;--as:#eceefc;--ok:#1a9d6b;--er:#d1394a;--wn:#b7791f}
+:root{--bg:#f4f5f8;--pn:#fff;--tx:#151a26;--mu:#667085;--ln:#e3e6ec;--ac:#3b4cca;--as:#eceefc;--ok:#1a9d6b;--er:#d1394a;--wn:#b7791f;--font-sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--font-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1219;--pn:#171b24;--tx:#e9ecf3;--mu:#8e98aa;--ln:#272d3a;--ac:#8a9bff;--as:#1d2440;--wn:#e0b252}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding-bottom:40px}
+body{margin:0;background:var(--bg);color:var(--tx);font:400 15px/1.55 var(--font-sans);-webkit-font-smoothing:antialiased;padding-bottom:40px}
+code,pre{font-family:var(--font-mono)}
 button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
 header{position:sticky;top:0;z-index:5;background:var(--pn);border-bottom:1px solid var(--ln);padding:12px 14px;padding-top:max(12px,env(safe-area-inset-top));display:flex;align-items:center;gap:10px}
 header b{flex:1}
-.wrap{max-width:820px;margin:0 auto;padding:14px}
-#tabs{display:flex;gap:6px;overflow-x:auto;padding:10px 14px;max-width:820px;margin:0 auto}
+.wrap{max-width:960px;margin:0 auto;padding:14px}
+#tabs{display:flex;gap:6px;overflow-x:auto;padding:10px 14px;max-width:960px;margin:0 auto}
 #tabs button{flex-shrink:0;padding:9px 14px;border:1px solid var(--ln);border-radius:20px;background:var(--pn)}
 #tabs button.on{background:var(--ac);border-color:var(--ac);color:#fff}
 .card{background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:14px;margin-bottom:10px}
@@ -620,14 +677,14 @@ async function call(path,body){
 async function load(){D=await call('/api/admin/data');$('#login').style.display='none';$('#app').style.display='block';view()}
 async function act(b){try{await call('/api/admin/action',b);await load()}catch(e){alert(e.message)}}
 function tabs(){const o=D.overview;
- const T=[['ov','Обзор'],['rp','Жалобы'+(o.reports_new?' ('+o.reports_new+')':'')],['ev','Ошибки'],['us','Пользователи ('+D.users.length+')'],['md','Модели']];
+ const T=[['ov','Обзор'],['rp','Жалобы'+(o.reports_new?' ('+o.reports_new+')':'')],['ev','Ошибки'],['us','Пользователи ('+D.users.length+')'],['md','Модели ('+D.models.length+')']];
  $('#tabs').innerHTML=T.map(([k,v])=>`<button class="${tab==k?'on':''}" data-tab="${k}">${v}</button>`).join('')}
 function view(){tabs();({ov:vOv,rp:vRp,ev:vEv,us:vUs,md:vMd})[tab]()}
 function vOv(){const o=D.overview;const st=o.storage=='upstash'?(o.storage_ok?'<div class="note" style="color:var(--ok);border-color:var(--ok)">✔ Данные сохраняются в Upstash и переживают перезапуски сервера.</div>':'<div class="note">⚠ Хранилище Upstash недоступно ('+esc(o.storage_error)+'). Изменения пока только в памяти сервера.</div>'):'<div class="note">⚠ Постоянное хранилище не подключено: данные стираются при перезапуске сервера.</div>';
  const c=(n,l)=>`<div class="card" style="margin:0"><div class="num">${n}</div><div class="lbl">${l}</div></div>`;
  $('#v').innerHTML=`${st}<div class="meta" style="margin-bottom:10px">${o.telegram?'Уведомления в Telegram включены.':'Telegram не подключён (необязательно).'}</div>
  <div class="grid">${c(o.reports_new,'новых жалоб')}${c(o.errors_24h,'ошибок за 24 ч')}${c(o.limits_24h,'лимитов моделей за 24 ч')}${c(o.asks,'запросов всего')}${c(o.users_total,'пользователей')}${c(o.models_ready+' из '+o.models_total,'моделей готово')}${c(dur(o.uptime),'работает с запуска')}</div>
- <div class="card"><h3>Модели на паузе</h3>${o.cooldown.length?o.cooldown.map(x=>`<div>${esc(x.name)} <span class="meta">ещё ${Math.ceil(x.left/60)} мин</span></div>`).join(''):'<span class="meta">Все доступны.</span>'}</div>
+ <div class="card"><h3>Модели на паузе</h3>${o.cooldown.length?o.cooldown.map(x=>`<div>${esc(x.name)} <span class="meta">ещё ${x.left} сек</span></div>`).join(''):'<span class="meta">Все доступны.</span>'}<div class="row"><button class="btn" data-a="cd_reset">Сбросить паузы моделей</button></div></div>
  <div class="card"><h3>Копия данных</h3><div class="meta">Скачайте жалобы, ошибки и список пользователей (без паролей) себе на телефон.</div><div class="row"><button class="btn" data-a="export">Скачать копию (JSON)</button></div></div>`}
 function vRp(){const L=D.reports;
  $('#v').innerHTML=(L.length?`<div class="row" style="margin:0 0 10px"><button class="btn" data-a="rp_clear">Удалить решённые</button></div>`:'')+(L.length?L.map(r=>`<div class="card">
@@ -650,10 +707,12 @@ function vUs(){const L=D.users;
 function vMd(){const L=D.models;
  $('#v').innerHTML=`<div class="card"><h3>Добавить модель</h3><input id="mn" placeholder="Название (как увидят в списке)">
  <select id="mp">${D.providers.map(p=>`<option>${p}</option>`).join('')}</select><input id="mi" placeholder="ID модели у провайдера">
- <select id="mk"><option value="text">Текст</option><option value="image">Картинки</option></select><button class="btn p" data-a="m_add">Добавить</button>
- <div class="meta" style="margin-top:8px">Ключ провайдера должен быть в Render → Environment. Правки ${D.overview.storage=='upstash'?'сохраняются в Upstash':'живут до перезапуска'}.${D.overview.models_custom?'</div><div class="row"><button class="btn" data-a="m_reset">Вернуть список из GitHub</button></div><div class="meta">':''}</div></div>`
- +L.map(m=>`<div class="card"><b>${esc(m.name)}</b> ${m.key?'<span class="badge ok">ключ есть</span>':'<span class="badge er">нет ключа</span>'} ${m.disabled?'<span class="badge wn">выключена</span>':''}
- <div class="meta">${esc(m.provider)} · ${esc(m.id)} · ${m.kind=='image'?'картинки':'текст'}</div>
+ <select id="mk"><option value="text">Текст</option><option value="image">Картинки</option></select>
+ <div class="row"><button class="btn p" data-a="m_add">Добавить</button><button class="btn" data-a="cd_reset">Сбросить паузы</button><button class="btn" data-a="m_seed">Загрузить полный список из кода</button>${D.overview.models_custom?'<button class="btn" data-a="m_reset">Вернуть список из GitHub</button>':''}</div>
+ <div class="meta" style="margin-top:8px">Ключ провайдера должен быть в Render → Environment. Правки ${D.overview.storage=='upstash'?'сохраняются в Upstash':'живут до перезапуска'}.</div></div>`
+ +L.map((m,idx)=>`<div class="card"><b>${idx+1}. ${esc(m.name)}</b> ${m.key?'<span class="badge ok">ключ есть</span>':'<span class="badge er">нет ключа</span>'} ${m.disabled?'<span class="badge wn">выключена</span>':''} ${m.dead?'<span class="badge wn">пауза '+m.dead_left+'с</span>':''}
+ <div class="meta">${esc(m.provider)} · <code>${esc(m.id)}</code> · ${m.kind=='image'?'картинки':'текст'}</div>
+ <div class="meta" style="margin-top:4px">Вызовы: <b>${m.calls||0}</b> · OK: <b>${m.ok||0}</b> · Ошибок: <b>${m.err||0}</b> · Замен: <b>${m.switches||0}</b> · Статус: <b>${esc(m.last_status||'ожидание')}</b></div>
  <div class="row"><button class="btn" data-a="m_tog" data-n="${esc(m.name)}" data-d="${m.disabled?0:1}">${m.disabled?'Включить':'Выключить'}</button><button class="btn d" data-a="m_del" data-n="${esc(m.name)}">Удалить</button></div></div>`).join('')}
 document.addEventListener('click',async e=>{
  const t=e.target.closest('[data-tab],[data-a]');if(!t)return;
@@ -661,6 +720,7 @@ document.addEventListener('click',async e=>{
  const a=t.dataset.a,id=t.dataset.id,v=x=>($(x)||{}).value||'';
  if(a=='logout'){sessionStorage.removeItem('apw');location.reload();return}
  if(a=='refresh'){try{await load()}catch(x){alert(x.message)}return}
+ if(a=='cd_reset')return act({action:'cooldown_reset'});
  if(a=='export'){const b=new Blob([JSON.stringify({reports:D.reports,events:D.events,users:D.users},null,1)],{type:'application/json'});const l=document.createElement('a');l.href=URL.createObjectURL(b);l.download='syntrating-backup.json';l.click();return}
  if(a=='rp_done'||a=='rp_new')return act({action:'report_status',id,status:a=='rp_done'?'done':'new'});
  if(a=='rp_del'){if(confirm('Удалить жалобу?'))act({action:'report_delete',id});return}
@@ -673,6 +733,7 @@ document.addEventListener('click',async e=>{
  if(a=='m_add')return act({action:'model_add',name:v('#mn'),provider:v('#mp'),id:v('#mi'),kind:v('#mk')});
  if(a=='m_tog')return act({action:'model_toggle',name:t.dataset.n,disabled:t.dataset.d=='1'});
  if(a=='m_del'){if(confirm('Удалить модель из списка?'))act({action:'model_delete',name:t.dataset.n});return}
+ if(a=='m_seed'){if(confirm('Записать актуальный список моделей из app.py в models.json и хранилище?'))act({action:'models_seed_default'});return}
  if(a=='m_reset'){if(confirm('Вернуть список моделей из файла models.json?'))act({action:'models_reset'});return}
 });
 $('#lf').onsubmit=async e=>{e.preventDefault();pw=$('#lp').value;$('#le').textContent='';
