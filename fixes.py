@@ -2,17 +2,6 @@
 
 Подключается из main.py:  admin.install(app); fixes.apply(app, admin)
 Ничего в app.py и admin.py править не нужно.
-
-Что делает:
-  * классификатор: «стартап», «карта», «март» больше не уходят в картинки
-  * мат-фильтр по целым словам (без ложных блокировок: «блеск», «бледный», «сучки»)
-  * стиль ответов: всегда «вы», имя редко, без «давайте подведём итог», без домыслов о стране,
-    оговорка для денег/здоровья/права
-  * фото: уменьшается на телефоне и читается моделью Gemini (inlineData)
-  * лимиты: длина запроса, размер тела, дневной лимит на пользователя (USER_DAILY_LIMIT, по умолчанию 100)
-  * картинки Pollinations: понятное сообщение при «busy / free limit» и кнопка «Повторить»
-  * админка: карточка «запросов сегодня» и кнопка «Проверить все модели»
-  * мелочи: /health, очистка старых задач, точная статистика, плавная печать, спокойные цвета
 """
 import json, os, random, re, threading, time, urllib.error, urllib.parse, uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -24,14 +13,17 @@ MAX_TASK = 4000
 MAX_BODY = 3500000
 USAGE = {"day": "", "total": 0, "ips": {}}
 USAGE_LOCK = threading.Lock()
-TEST = {"running": False, "done": 0, "total": 0}
+TEST = {"running": False, "done": 0, "total": 0, "provider": ""}
 
-# ---------- распознавание просьбы нарисовать ----------
+# ---------- распознавание просьбы нарисовать и профиль задачи ----------
 IMG_RE = re.compile(
     r"\bнарису\w*"
     r"|\b(?:сгенерируй\w*|создай\w*|сделай\w*)\s+(?:\w+\s+){0,2}(?:картинк|изображени|фото|иллюстраци|логотип|аватар)\w*"
     r"|\b3d[- ]?рендер\w*|\bdraw\s+(?:me\s+)?(?:an?|the)\b"
     r"|\bgenerate\s+(?:an?\s+)?(?:image|picture|photo|logo)\b|նկարիր", re.I)
+CODE_RE = re.compile(
+    r"\b(?:код|python|javascript|typescript|html|css|sql|react|node|api|баг|ошибк\w*|скрипт|функци\w*|class |def |SELECT )\b",
+    re.I)
 COMPLEX = ("напиши код", "код ", "python", "javascript", "html", "sql", "архитектур", "сравни", "разбери",
            "почему ", "как сделать", "пошагов", "план ", "проанализируй", "оптимизируй", "исправь ошибку",
            "write code", "explain ", "compare ", "plan ")
@@ -43,6 +35,17 @@ def classify_local(task, has_attachments=False):
     if IMG_RE.search(low):
         return "image"
     if has_attachments or len(s) > 130 or "\n" in s or any(w in low for w in COMPLEX):
+        return "council"
+    return "fast"
+
+
+def classify_profile(task, has_attachments=False):
+    s = (task or "").strip()
+    if IMG_RE.search(s):
+        return "image"
+    if CODE_RE.search(s):
+        return "code"
+    if has_attachments or len(s) > 130 or "\n" in s or any(w in s.lower() for w in COMPLEX):
         return "council"
     return "fast"
 
@@ -105,6 +108,7 @@ function hasSwear(s){
  return w.concat(w2).some(x=>BAD_WORD.test(x))}
 const SYS_RE=/^(Сообщение или имя содержат|Нельзя отправлять|Запрос отменён|Нет интернета|Не удалось связаться|Не подключено|Ошибка:|Сейчас лимиты|Дневной лимит|На сегодня общий лимит|Не удалось проанализировать|Не удалось прочитать фото|Фото сейчас)/;
 const ATT_DATA={};
+let chatSearch='';
 function shrinkImage(file){return new Promise((res,rej)=>{
  const u=URL.createObjectURL(file),im=new Image();
  im.onload=()=>{
@@ -145,11 +149,64 @@ function retryImg(key){
  const x=m.images[p[1]];delete IMG[x.url];
  x.url=x.url.replace(/seed=\d+/,'seed='+Math.floor(Math.random()*1e9));
  saveSessions();render()}
+function exportCurrentChat(){
+ const cur=sessions.find(s=>s.id===activeId);
+ const msgs=cur&&cur.messages||[];
+ if(!msgs.length)return alert('В чате пока нет сообщений');
+ const lines=['# '+(cur.title||'Чат'), ''];
+ msgs.forEach(m=>{
+  lines.push(m.role==='user'?'## Вы':'## Syntrating');
+  lines.push(m.text||'');
+  if(m.images&&m.images.length)m.images.forEach(x=>{if(x.url)lines.push('!['+x.who+']('+x.url+')')});
+  lines.push('');
+ });
+ const b=new Blob([lines.join('\n')],{type:'text/markdown;charset=utf-8'});
+ const a=document.createElement('a');a.href=URL.createObjectURL(b);
+ a.download=(cur.title||'chat').replace(/[^a-zа-яё0-9_-]+/gi,'_').slice(0,40)+'.md';
+ a.click();
+}
+function renameCurrentChat(){
+ const cur=sessions.find(s=>s.id===activeId);
+ if(!cur)return;
+ const nv=prompt('Новое название чата',cur.title||'Чат');
+ if(nv&&nv.trim()){cur.title=nv.trim().slice(0,42);saveSessions();renderHistory()}
+}
+function deleteCurrentChat(){
+ if(!activeId)return;
+ if(!confirm('Удалить этот чат из истории?'))return;
+ sessions=sessions.filter(s=>s.id!==activeId);
+ activeId=null;
+ saveSessions();renderHistory();render(1);
+}
+let recObj=null,recActive=false;
+function toggleVoice(){
+ const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ const btn=document.getElementById('micBtn');
+ if(!SR)return alert('Голосовой ввод не поддерживается в этом браузере');
+ if(recActive&&recObj){recObj.stop();recActive=false;if(btn)btn.classList.remove('rec');return}
+ recObj=new SR();
+ recObj.lang=cfg.lang==='hy'?'hy-AM':cfg.lang==='en'?'en-US':'ru-RU';
+ recObj.interimResults=false;
+ recActive=true;
+ if(btn)btn.classList.add('rec');
+ recObj.onresult=ev=>{
+  const txt=(ev.results&&ev.results[0]&&ev.results[0][0]&&ev.results[0][0].transcript)||'';
+  if(txt){T.value=(T.value?T.value+' ':'')+txt;T.dispatchEvent(new Event('input'));T.focus()}
+ };
+ recObj.onend=()=>{recActive=false;if(btn)btn.classList.remove('rec')};
+ recObj.onerror=()=>{recActive=false;if(btn)btn.classList.remove('rec')};
+ recObj.start();
+}
 """
 
 FIXCSS = (".imgph{aspect-ratio:1;display:flex;flex-direction:column;align-items:center;justify-content:center;"
           "text-align:center;gap:8px;padding:10px;border:1px dashed var(--ln);border-radius:10px;color:var(--mu);font-size:13px}"
-          ".imgph button{padding:6px 12px;border:1px solid var(--ln);border-radius:10px;background:var(--pn)}")
+          ".imgph button{padding:6px 12px;border:1px solid var(--ln);border-radius:10px;background:var(--pn)}"
+          "#micBtn{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:transparent;color:var(--tx);flex-shrink:0;display:flex;align-items:center;justify-content:center}"
+          "#micBtn.rec{background:var(--er);color:#fff;border-color:var(--er)}"
+          ".chat-search{width:100%;padding:8px 10px;border:1px solid var(--ln);border-radius:10px;background:var(--bg);font-size:13px;margin-bottom:8px;outline:none}"
+          ".chat-tools{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}"
+          ".chat-tools button{font-size:12px;padding:5px 8px;border:1px solid var(--ln);border-radius:9px;background:var(--bg)}")
 
 
 def _sub(text, old, new, label):
@@ -160,18 +217,15 @@ def _sub(text, old, new, label):
 
 
 def patch_page(page):
-    # мат-фильтр: убираем старый, новый определён в FIXJS
     a, b = page.find("const BAD_RE="), page.find("function cleanTex(s){")
     if a != -1 and b > a:
         page = page[:a] + page[b:]
     else:
         print("[fixes] не найдено место для правки: старый мат-фильтр", flush=True)
-    # цвета моделей
     page2 = re.sub(r"const col=n=>[^\n]*\n", "const col=n=>modelColor(n);\n", page, count=1)
     if page2 == page:
         print("[fixes] не найдено место для правки: цвета", flush=True)
     page = page2
-    # картинки: умная загрузка и «Повторить»
     a = page.find("if(m.images&&m.images.length)h+=")
     b = page.find("</div>`;", a) if a != -1 else -1
     if a != -1 and b != -1:
@@ -181,16 +235,13 @@ def patch_page(page):
         print("[fixes] не найдено место для правки: блок картинок", flush=True)
     page = _sub(page, "if(b=t.closest('[data-c]'))",
                 "if(b=t.closest('[data-retry]')){retryImg(b.dataset.retry);return}\n if(b=t.closest('[data-c]'))", "retry")
-    # кнопка «Пожаловаться» не нужна под системными сообщениями
     page = _sub(page, "<button data-rp=\"${i}\">${rt('btn')}</button>",
                 "${SYS_RE.test(m.text||'')?'':'<button data-rp=\"'+i+'\">'+rt('btn')+'</button>'}", "кнопка жалобы")
-    # плавная печать без перерисовки всего чата
     page2 = re.sub(r"(msg\.shown=Math\.min\(full\.length,\(msg\.shown\|\|0\)\+step\);\s*)render\(\);",
                    lambda m: m.group(1) + "tickType(msg);", page, count=1)
     if page2 == page:
         print("[fixes] не найдено место для правки: печать ответа", flush=True)
     page = page2
-    # фото: уменьшение на телефоне и отправка модели
     page = _sub(page, "let thumb='',textContent='';", "let thumb='',textContent='',imgData=null;", "handleFiles 1")
     page = _sub(page, "try{thumb=await readFileAsDataUrl(f)}catch(e){}",
                 "try{imgData=await shrinkImage(f);thumb=imgData.thumb}catch(e){imgData=null}", "handleFiles 2")
@@ -202,6 +253,19 @@ def patch_page(page):
     page = _sub(page, "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
                 "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
                 "atts.forEach(x=>{delete ATT_DATA[x.id]});", "apiAtts")
+    # поиск, управление чатом и микрофон
+    page = _sub(page, '<div id="hl" class="hist-list"></div>',
+                '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
+                '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
+                '<button type="button" onclick="exportCurrentChat()">Экспорт .md</button>'
+                '<button type="button" onclick="deleteCurrentChat()">Удалить</button></div>'
+                '<div id="hl" class="hist-list"></div>', "поиск и управление чатом")
+    page = _sub(page, "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
+                "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
+                "фильтр поиска")
+    page = _sub(page, '<textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>',
+                '<textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>'
+                '<button type="button" id="micBtn" onclick="toggleVoice()" aria-label="Голосовой ввод">🎙</button>', "микрофон")
     page = _sub(page, "</style>", FIXCSS + "</style>", "css")
     page = _sub(page, "<script>", "<script>\n" + FIXJS, "script")
     return page
@@ -218,45 +282,75 @@ def patch_admin_page(ap):
     return ap
 
 
-# ---------- фото: чтение моделью Gemini ----------
+# ---------- фото: чтение моделью Gemini с запасным вариантом через OpenRouter ----------
 def _vision_answer(app, admin, job, task, history, atts, code, uname):
     pics = [a for a in atts if a.get("kind") == "image" and a.get("data")][:3]
     if not pics:
         return "Не удалось прочитать фото (формат не поддерживается браузером). Попробуйте JPG или PNG."
-    models = [m for m in app.load() if m.get("provider") == "gemini" and m.get("kind", "text") == "text"
-              and app.has_key(m) and not app.is_dead(m)]
-    if not models:
-        return ("Фото сейчас анализировать нечем: нужна модель Gemini (ключ GEMINI_API_KEY в Render → Environment) "
-                "или её лимит временно исчерпан.")
     system = ("Посмотри на приложенные изображения и ответь на запрос пользователя. Отвечай точно и по делу, "
               "без выдумок: если что-то не видно, так и скажи.")
-    parts = [{"text": app.mkbase(history, task, code, atts, uname)}] + [
-        {"inlineData": {"mimeType": a.get("mime") or "image/jpeg", "data": a["data"]}} for a in pics]
-    body = {"systemInstruction": {"parts": [{"text": app.with_now(system, code, uname)}]},
-            "contents": [{"role": "user", "parts": parts}], "generationConfig": {"maxOutputTokens": 900}}
+    base_prompt = app.mkbase(history, task, code, atts, uname)
     last = "нет ответа"
-    for m in models:
-        if app.is_cancelled(job):
-            return "Запрос отменён."
-        url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (
-            urllib.parse.quote(m["id"]), os.environ.get(app.KEYS["gemini"], ""))
-        try:
-            d = app.post(url, {}, body)
-            out = "".join(x.get("text", "") for x in d["candidates"][0]["content"]["parts"]).strip()
-            if out:
-                _rec(admin, m["name"], True, "OK (фото)")
-                return out
-            last = "пустой ответ"
-        except urllib.error.HTTPError as e:
-            text = e.read().decode("utf-8", "ignore")[:200]
-            last = "HTTP %d" % e.code
-            app.DEAD[m["name"]] = time.time() + (3600 - app.DEAD_FOR if e.code == 404 else 0)
-            _rec(admin, m["name"], False, last)
-            _log(admin, "limit" if e.code in (403, 429, 503) else "error", m["name"], text)
-        except Exception as ex:
-            last = str(ex)[:100]
-            _rec(admin, m["name"], False, last)
-            _log(admin, "error", m["name"], ex)
+
+    # 1. Gemini inlineData
+    gem_models = [m for m in app.load() if m.get("provider") == "gemini" and m.get("kind", "text") == "text"
+                  and app.has_key(m) and not app.is_dead(m)]
+    if gem_models:
+        parts = [{"text": base_prompt}] + [
+            {"inlineData": {"mimeType": a.get("mime") or "image/jpeg", "data": a["data"]}} for a in pics]
+        body = {"systemInstruction": {"parts": [{"text": app.with_now(system, code, uname)}]},
+                "contents": [{"role": "user", "parts": parts}], "generationConfig": {"maxOutputTokens": 900}}
+        for m in gem_models:
+            if app.is_cancelled(job):
+                return "Запрос отменён."
+            url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (
+                urllib.parse.quote(m["id"]), os.environ.get(app.KEYS["gemini"], ""))
+            try:
+                d = app.post(url, {}, body)
+                out = "".join(x.get("text", "") for x in d["candidates"][0]["content"]["parts"]).strip()
+                if out:
+                    _rec(admin, m["name"], True, "OK (фото)")
+                    return out
+                last = "пустой ответ"
+            except urllib.error.HTTPError as e:
+                text = e.read().decode("utf-8", "ignore")[:200]
+                last = "HTTP %d" % e.code
+                app.DEAD[m["name"]] = time.time() + (3600 - app.DEAD_FOR if e.code == 404 else 0)
+                _rec(admin, m["name"], False, last)
+                _log(admin, "limit" if e.code in (403, 429, 503) else "error", m["name"], text)
+            except Exception as ex:
+                last = str(ex)[:100]
+                _rec(admin, m["name"], False, last)
+                _log(admin, "error", m["name"], ex)
+
+    # 2. Запасной вариант через OpenRouter
+    or_key = os.environ.get(app.KEYS.get("openrouter", ""), "")
+    if or_key and not app.is_cancelled(job):
+        or_cands = [m for m in app.load() if m.get("provider") == "openrouter" and m.get("kind", "text") == "text"
+                    and app.has_key(m) and not app.is_dead(m)
+                    and ("vl" in m["id"].lower() or "vision" in m["id"].lower() or "gemma" in m["id"].lower())]
+        if not or_cands:
+            or_cands = [{"name": "OpenRouter Vision", "provider": "openrouter", "id": "openrouter/free", "kind": "text"}]
+        content = [{"type": "text", "text": base_prompt}] + [
+            {"type": "image_url", "image_url": {"url": f"data:{a.get('mime') or 'image/jpeg'};base64,{a['data']}"}}
+            for a in pics]
+        for m in or_cands[:3]:
+            try:
+                d = app.post(app.BASES["openrouter"] + "/chat/completions",
+                             {"Authorization": "Bearer " + or_key},
+                             {"model": m["id"], "max_tokens": 900,
+                              "messages": [{"role": "system", "content": app.with_now(system, code, uname)},
+                                           {"role": "user", "content": content}]})
+                out = (d["choices"][0]["message"].get("content") or "").strip()
+                if out:
+                    _rec(admin, m["name"], True, "OK (фото)")
+                    return out
+            except Exception as ex:
+                last = str(ex)[:100]
+                _rec(admin, m["name"], False, last)
+
+    if not gem_models and not or_key:
+        return ("Фото сейчас анализировать нечем: нужен ключ GEMINI_API_KEY или OPENROUTER_API_KEY в настройках сервера.")
     return "Не удалось проанализировать фото (%s). Попробуйте позже." % last
 
 
@@ -274,11 +368,12 @@ def _log(admin, kind, model, text):
         pass
 
 
-# ---------- проверка всех моделей одной кнопкой ----------
-def _test_all(app):
-    TEST.update(running=True, done=0, total=0)
+# ---------- проверка всех моделей или одного провайдера ----------
+def _test_all(app, provider_filter=""):
+    TEST.update(running=True, done=0, total=0, provider=provider_filter or "")
     try:
-        ms = [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)]
+        ms = [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)
+              and (not provider_filter or m.get("provider") == provider_filter)]
         TEST["total"] = len(ms)
 
         def one(m):
@@ -288,7 +383,7 @@ def _test_all(app):
                 cd = getattr(e, "cooldown", None) or app.DEAD_FOR
                 app.DEAD[m["name"]] = time.time() + max(0, cd - app.DEAD_FOR)
             except (KeyError, IndexError):
-                pass          # модель ответила, но без текста: ключ и id рабочие
+                pass
             except Exception:
                 app.DEAD[m["name"]] = time.time()
             finally:
@@ -296,7 +391,7 @@ def _test_all(app):
         with ThreadPoolExecutor(6) as ex:
             list(ex.map(one, ms))
     finally:
-        TEST["running"] = False
+        TEST.update(running=False, provider="")
 
 
 def _clean_jobs(app):
@@ -309,7 +404,6 @@ def _clean_jobs(app):
 
 # ---------- подключение ----------
 def apply(app, admin):
-    # 1. логика
     app.classify_local = classify_local
     app.has_profanity = has_profanity
 
@@ -319,7 +413,17 @@ def apply(app, admin):
     app.now_context = lambda lang="ru", user_name="": orig_now_context(lang, user_name).replace(
         "Обращайся к нему по имени естественно.", "Используй имя редко.")
 
-    # модель на паузе не трогаем: берём живую из запасных
+    # умный роутинг под профиль задачи (код / совет / быстрый ответ)
+    orig_pick = app.pick_live
+
+    def pick_live(models, prefs):
+        prof = getattr(app, "_current_profile", "fast")
+        if prof == "code":
+            code_pref = ["Codestral", "Qwen3 Coder · OpenRouter", "DeepSeek V3 · OpenRouter", "GPT-OSS 120B · Groq"] + list(prefs)
+            return orig_pick(models, code_pref)
+        return orig_pick(models, prefs)
+    app.pick_live = pick_live
+
     orig_safe = app.safe
 
     def safe(m, *a, **kw):
@@ -330,7 +434,6 @@ def apply(app, admin):
         return orig_safe(m, *a, **kw)
     app.safe = safe
 
-    # у Pollinations каждая картинка со своим seed (повтор даёт новую)
     orig_gen = app.gen_image
 
     def gen_image(m, prompt):
@@ -340,7 +443,6 @@ def apply(app, admin):
         return u
     app.gen_image = gen_image
 
-    # статистика админки: резервная модель считалась дважды
     if hasattr(admin, "_rec_model"):
         orig_rec = admin._rec_model
 
@@ -350,12 +452,12 @@ def apply(app, admin):
             return orig_rec(name, ok=ok, status=status, switched=switched)
         admin._rec_model = rec
 
-    # 2. запуск задачи: фото и метка времени
     orig_run = app.run
 
     def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None, user_name=""):
         job.setdefault("ts", time.time())
         atts = attachments or []
+        app._current_profile = classify_profile(task, bool(atts))
         if any(a.get("kind") == "image" for a in atts):
             code, uname = app.norm_lang(lang), (user_name or "").strip()[:40]
             try:
@@ -368,12 +470,12 @@ def apply(app, admin):
                     job["final"] = _vision_answer(app, admin, job, task, history, atts, code, uname)
             except Exception as e:
                 job["final"] = "Ошибка: %s" % str(e)[:200]
-            job["done"] = True
+            finally:
+                job["done"] = True
             return
         return orig_run(job, task, history, names, editor, rounds, mode, fast, lang, attachments, user_name)
     app.run = run
 
-    # 3. защита входящих запросов
     orig_get, orig_post = app.H.do_GET, app.H.do_POST
 
     def do_get(self):
@@ -394,13 +496,13 @@ def apply(app, admin):
         if n <= 0 or n > MAX_BODY:
             return self.send({"error": "Слишком большой запрос"}, 413)
         raw = self.rfile.read(n)
-        self.rfile = BytesIO(raw)
-        if not self.authed():
-            return orig_post(self)
         try:
             d = json.loads(raw)
             assert isinstance(d, dict)
         except Exception:
+            return self.send({"error": "Некорректный JSON"}, 400)
+        if not self.authed():
+            self.rfile = BytesIO(raw)
             return orig_post(self)
         d["task"] = str(d.get("task", ""))[:MAX_TASK]
         d["user_name"] = re.sub(r"[\x00-\x1f]+", " ", str(d.get("user_name", "")))[:40]
@@ -423,9 +525,7 @@ def apply(app, admin):
         d["attachments"] = atts
         ok, msg = quota_take(admin.ip_of(self))
         if not ok:
-            jid = uuid.uuid4().hex
-            with app.JOBS_LOCK:
-                app.JOBS[jid] = {"events": [], "done": True, "cancel": False, "final": msg, "ts": time.time()}
+            jid = app.register_job({"events": [], "done": True, "cancel": False, "final": msg, "ts": time.time()})
             return self.send({"id": jid})
         body = json.dumps(d, ensure_ascii=False).encode()
         self.rfile = BytesIO(body)
@@ -433,20 +533,23 @@ def apply(app, admin):
         return orig_post(self)
     app.H.do_GET, app.H.do_POST = do_get, do_post
 
-    # 4. очистка старых задач
     def cleaner():
         while True:
             time.sleep(600)
             _clean_jobs(app)
     threading.Thread(target=cleaner, daemon=True).start()
 
-    # 5. админка: проверка моделей и счётчик за сегодня
     orig_act = admin.act
 
     def act(d):
         if d.get("action") == "models_test":
             if not TEST["running"]:
-                threading.Thread(target=_test_all, args=(app,), daemon=True).start()
+                threading.Thread(target=_test_all, args=(app, ""), daemon=True).start()
+            return {"ok": True}
+        if d.get("action") == "models_test_provider":
+            prov = str(d.get("provider") or "")
+            if not TEST["running"]:
+                threading.Thread(target=_test_all, args=(app, prov), daemon=True).start()
             return {"ok": True}
         return orig_act(d)
     admin.act = act
@@ -456,10 +559,9 @@ def apply(app, admin):
     def snapshot():
         s = orig_snapshot()
         s["overview"].update(today=used_today(), limit_user=USER_LIMIT, testing=TEST["running"],
-                             test_done=TEST["done"], test_total=TEST["total"])
+                             test_done=TEST["done"], test_total=TEST["total"], test_provider=TEST["provider"])
         return s
     admin.snapshot = snapshot
     admin.ADMIN_PAGE = patch_admin_page(admin.ADMIN_PAGE)
 
-    # 6. страница чата
     app.PAGE = patch_page(app.PAGE)
