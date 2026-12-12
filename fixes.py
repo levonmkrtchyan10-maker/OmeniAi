@@ -17,11 +17,22 @@ from io import BytesIO
 USER_LIMIT = int(os.environ.get("USER_DAILY_LIMIT", "100"))
 GLOBAL_LIMIT = int(os.environ.get("GLOBAL_DAILY_LIMIT", "0"))  # 0 = выключено
 TEAM_COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "4"))
+MANUAL_PAUSED = set()
+MANUAL_PAUSED_LOCK = threading.Lock()
 MAX_TASK = 4000
 MAX_BODY = 3500000
 USAGE = {"day": "", "total": 0, "ips": {}}
 USAGE_LOCK = threading.Lock()
 TEST = {"running": False, "done": 0, "total": 0, "provider": ""}
+
+TEAM_PREF = [
+    "DeepSeek V3 · OpenRouter",
+    "Qwen3 Coder · OpenRouter",
+    "GPT-OSS 120B · Groq",
+    "Qwen3 235B A22B · OpenRouter",
+    "Gemini 3.5 Flash-Lite",
+    "Codestral",
+]
 
 # ---------- распознавание просьбы нарисовать, офлайн-запоминания и профиля ----------
 IMG_RE = re.compile(
@@ -522,6 +533,19 @@ def patch_page(page):
 def patch_admin_page(ap):
   ap = _sub(
       ap,
+      "<tr><th>#</th><th>Название</th><th>Провайдер</th><th>ID модели</th><th>Тип</th><th>Ключ</th><th>Пауза</th><th>Вызовы / OK / Ош.</th><th>Замен</th><th>Статус</th></tr>",
+      "<tr><th>#</th><th>Название</th><th>Провайдер</th><th>ID модели</th><th>Тип</th><th>Ключ</th><th>Пауза</th><th>Вызовы / OK / Ош.</th><th>Замен</th><th>Статус</th><th>Управление</th></tr>",
+      "админка: заголовок таблицы",
+  )
+  ap = _sub(
+      ap,
+      "<td>${esc(m.last_status||'ожидание')}</td>\n </tr>",
+      "<td>${esc(m.last_status||'ожидание')}</td>\n"
+      "  <td><button type=\"button\" onclick=\"togglePauseModel('${encodeURIComponent(m.name)}',${m.dead?'false':'true'})\" style=\"padding:5px 9px;font-size:12px\">${m.dead?'Снять паузу':'На паузу'}</button></td>\n </tr>",
+      "админка: кнопка паузы строки",
+  )
+  ap = _sub(
+      ap,
       '<button class="pri" onclick="resetDead()">Сбросить паузы моделей</button>',
       '<button class="pri" onclick="resetDead()">Сбросить паузы моделей</button>'
       '<button onclick="testAllModels()">Проверить все модели</button>',
@@ -530,8 +554,9 @@ def patch_admin_page(ap):
   ap = _sub(
       ap,
       "async function saveJson(){",
+      "async function togglePauseModel(encName,pause){const name=decodeURIComponent(encName);paint(await req('/api/admin/set-pause',{name,pause}));$('#statusMsg').textContent=(pause?'Поставлена на паузу: ':'Снята с паузы: ')+name}\n"
       "async function testAllModels(){const d=await req('/api/admin/test-models',{});$('#statusMsg').textContent=d.msg||'Проверка запущена';setTimeout(loadState,2500)}\nasync function saveJson(){",
-      "админка: функция проверки",
+      "админка: обработчики паузы и теста",
   )
   return ap
 
@@ -755,6 +780,32 @@ def _clean_jobs(app):
       app.JOBS.pop(k, None)
 
 
+def _select_team_models(app, names, cap):
+  live_keyed = [
+      m
+      for m in app.load()
+      if m.get("kind", "text") == "text"
+      and app.has_key(m)
+      and not app.is_dead(m)
+  ]
+  if names:
+    named = [m for m in live_keyed if m["name"] in names]
+    if named:
+      return named[:cap]
+  pref_rank = {n: i for i, n in enumerate(TEAM_PREF)}
+  ordered = sorted(
+      live_keyed,
+      key=lambda m: (0 if m["name"] in pref_rank else 1, pref_rank.get(m["name"], 999)),
+  )
+  if ordered:
+    return ordered[:cap]
+  return [
+      m
+      for m in app.load()
+      if m.get("kind", "text") == "text" and app.has_key(m)
+  ][:cap]
+
+
 # ---------- сплочённый совет нескольких моделей ----------
 def _team_council(
     app, job, task, history, names, editor, rounds, lang="ru", attachments=None, user_name=""
@@ -763,22 +814,7 @@ def _team_council(
   lang_name = app.LANG_CONFIG[code]["lang_name"]
   ev = job["events"]
   cap = max(2, TEAM_COUNCIL_MAX)
-
-  cands = [
-      m
-      for m in app.load()
-      if m.get("kind", "text") == "text"
-      and app.has_key(m)
-      and (not names or m["name"] in names)
-      and not app.is_dead(m)
-  ]
-  if not cands:
-    cands = [
-        m
-        for m in app.load()
-        if m.get("kind", "text") == "text" and app.has_key(m)
-    ]
-  models = cands[:cap]
+  models = _select_team_models(app, names, cap)
   job["names"] = [m["name"] for m in models]
 
   base = app.mkbase(history, task, code, attachments, user_name)
@@ -787,6 +823,7 @@ def _team_council(
       "Практическая реализация, интерфейс и код",
       "Баланс, риски, крайние случаи и проверка на ошибки",
       "Удобство использования, детали и итоговая цельность",
+      "Финальная сверка полноты и качества ответа",
   ]
   answers = {}
   ev.append({
@@ -873,6 +910,17 @@ def apply(app, admin=None):
   app.COUNCIL_MAX = max(2, TEAM_COUNCIL_MAX)
   app.classify_local = classify_local
   app.has_profanity = has_profanity
+
+  orig_dead_left = app.dead_left
+
+  def dead_left(m):
+    with MANUAL_PAUSED_LOCK:
+      if m["name"] in MANUAL_PAUSED:
+        return 86400
+    return orig_dead_left(m)
+
+  app.dead_left = dead_left
+  app.is_dead = lambda m: app.dead_left(m) > 0
 
   orig_with_now = app.with_now
 
@@ -997,14 +1045,8 @@ def apply(app, admin=None):
     )
     eff_names = list(names or [])
     if not eff_names and team:
-      live = [
-          m.get("name")
-          for m in app.load()
-          if m.get("kind", "text") == "text"
-          and app.has_key(m)
-          and not app.is_dead(m)
-      ]
-      eff_names = live[: max(2, TEAM_COUNCIL_MAX)]
+      picked = _select_team_models(app, [], max(2, TEAM_COUNCIL_MAX))
+      eff_names = [m["name"] for m in picked]
 
     try:
       if eff_mode == "council" and team:
@@ -1063,6 +1105,24 @@ def apply(app, admin=None):
       if not TEST["running"]:
         threading.Thread(target=_test_all, args=(app, ""), daemon=True).start()
       return self.send({"ok": True, "msg": "Проверка моделей запущена"})
+    if parsed_path == "/api/admin/set-pause":
+      if not self.authed():
+        return self.send({"error": "auth"}, 401)
+      try:
+        n = int(self.headers.get("Content-Length") or 0)
+        d = json.loads(self.rfile.read(n))
+      except Exception:
+        return self.send({"ok": False, "error": "Некорректный JSON"}, 400)
+      name = str(d.get("name") or "")
+      pause = bool(d.get("pause"))
+      if name:
+        with MANUAL_PAUSED_LOCK:
+          if pause:
+            MANUAL_PAUSED.add(name)
+          else:
+            MANUAL_PAUSED.discard(name)
+            app.DEAD.pop(name, None)
+      return self.send({"ok": True, **app.build_admin_snapshot()})
     if parsed_path != "/api/ask":
       return orig_post(self)
     try:
