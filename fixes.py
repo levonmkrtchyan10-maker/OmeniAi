@@ -180,33 +180,34 @@ function deleteCurrentChat(){
 }
 let recObj=null,recActive=false;
 function toggleVoice(){
+ const menu=document.getElementById('attachMenu');
+ if(menu)menu.classList.remove('open');
  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
- const btn=document.getElementById('micBtn');
+ const lbl=document.getElementById('voiceLbl');
  if(!SR)return alert('Голосовой ввод не поддерживается в этом браузере');
- if(recActive&&recObj){recObj.stop();recActive=false;if(btn)btn.classList.remove('rec');return}
+ if(recActive&&recObj){recObj.stop();recActive=false;if(lbl)lbl.textContent='Голосовой ввод';return}
  recObj=new SR();
  recObj.lang=cfg.lang==='hy'?'hy-AM':cfg.lang==='en'?'en-US':'ru-RU';
  recObj.interimResults=false;
  recActive=true;
- if(btn)btn.classList.add('rec');
+ if(lbl)lbl.textContent='Слушаю… (нажмите для стоп)';
  recObj.onresult=ev=>{
   const txt=(ev.results&&ev.results[0]&&ev.results[0][0]&&ev.results[0][0].transcript)||'';
   if(txt){T.value=(T.value?T.value+' ':'')+txt;T.dispatchEvent(new Event('input'));T.focus()}
  };
- recObj.onend=()=>{recActive=false;if(btn)btn.classList.remove('rec')};
- recObj.onerror=()=>{recActive=false;if(btn)btn.classList.remove('rec')};
+ recObj.onend=()=>{recActive=false;if(lbl)lbl.textContent='Голосовой ввод'};
+ recObj.onerror=()=>{recActive=false;if(lbl)lbl.textContent='Голосовой ввод'};
  recObj.start();
 }
 """
 
 FIXCSS = (".imgph{aspect-ratio:1;display:flex;flex-direction:column;align-items:center;justify-content:center;"
           "text-align:center;gap:8px;padding:10px;border:1px dashed var(--ln);border-radius:10px;color:var(--mu);font-size:13px}"
-          ".imgph button{padding:6px 12px;border:1px solid var(--ln);border-radius:10px;background:var(--pn)}"
-          "#micBtn{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:transparent;color:var(--tx);flex-shrink:0;display:flex;align-items:center;justify-content:center}"
-          "#micBtn.rec{background:var(--er);color:#fff;border-color:var(--er)}"
-          ".chat-search{width:100%;padding:8px 10px;border:1px solid var(--ln);border-radius:10px;background:var(--bg);font-size:13px;margin-bottom:8px;outline:none}"
+          ".imgph button{padding:6px 12px;border:1px solid var(--ln);border-radius:10px;background:transparent}"
+          "#attachMenu button,#attachMenu button:hover{background:transparent!important}"
+          ".chat-search{width:100%;padding:8px 10px;border:1px solid var(--ln);border-radius:10px;background:transparent;font-size:13px;margin-bottom:8px;outline:none}"
           ".chat-tools{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}"
-          ".chat-tools button{font-size:12px;padding:5px 8px;border:1px solid var(--ln);border-radius:9px;background:var(--bg)}")
+          ".chat-tools button{font-size:12px;padding:5px 8px;border:1px solid var(--ln);border-radius:9px;background:transparent}")
 
 
 def _sub(text, old, new, label):
@@ -253,7 +254,7 @@ def patch_page(page):
     page = _sub(page, "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
                 "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
                 "atts.forEach(x=>{delete ATT_DATA[x.id]});", "apiAtts")
-    # поиск, управление чатом и микрофон
+    # поиск и управление чатом
     page = _sub(page, '<div id="hl" class="hist-list"></div>',
                 '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
                 '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
@@ -263,9 +264,13 @@ def patch_page(page):
     page = _sub(page, "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
                 "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
                 "фильтр поиска")
-    page = _sub(page, '<textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>',
-                '<textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>'
-                '<button type="button" id="micBtn" onclick="toggleVoice()" aria-label="Голосовой ввод">🎙</button>', "микрофон")
+    # голосовой ввод внутри меню «+» с прозрачной иконкой
+    page = _sub(page, '<span id="addFileLbl">Добавить файл</span>\n    </button>',
+                '<span id="addFileLbl">Добавить файл</span>\n    </button>'
+                '<button type="button" onclick="toggleVoice()" style="background:transparent">'
+                '<svg class="ico" style="background:transparent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+                '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/></svg>'
+                '<span id="voiceLbl">Голосовой ввод</span></button>', "микрофон в меню +")
     page = _sub(page, "</style>", FIXCSS + "</style>", "css")
     page = _sub(page, "<script>", "<script>\n" + FIXJS, "script")
     return page
@@ -292,7 +297,6 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
     base_prompt = app.mkbase(history, task, code, atts, uname)
     last = "нет ответа"
 
-    # 1. Gemini inlineData
     gem_models = [m for m in app.load() if m.get("provider") == "gemini" and m.get("kind", "text") == "text"
                   and app.has_key(m) and not app.is_dead(m)]
     if gem_models:
@@ -323,7 +327,6 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
                 _rec(admin, m["name"], False, last)
                 _log(admin, "error", m["name"], ex)
 
-    # 2. Запасной вариант через OpenRouter
     or_key = os.environ.get(app.KEYS.get("openrouter", ""), "")
     if or_key and not app.is_cancelled(job):
         or_cands = [m for m in app.load() if m.get("provider") == "openrouter" and m.get("kind", "text") == "text"
@@ -413,7 +416,6 @@ def apply(app, admin):
     app.now_context = lambda lang="ru", user_name="": orig_now_context(lang, user_name).replace(
         "Обращайся к нему по имени естественно.", "Используй имя редко.")
 
-    # умный роутинг под профиль задачи (код / совет / быстрый ответ)
     orig_pick = app.pick_live
 
     def pick_live(models, prefs):
