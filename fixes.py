@@ -4,6 +4,7 @@
 Ничего в app.py и admin.py править не нужно.
 """
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 import json
 import os
 import random
@@ -12,7 +13,6 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from io import BytesIO
 
 USER_LIMIT = int(os.environ.get("USER_DAILY_LIMIT", "100"))
 GLOBAL_LIMIT = int(os.environ.get("GLOBAL_DAILY_LIMIT", "0"))  # 0 = выключено
@@ -26,12 +26,11 @@ USAGE_LOCK = threading.Lock()
 TEST = {"running": False, "done": 0, "total": 0, "provider": ""}
 
 TEAM_PREF = [
+    "Gemini 3.5 Flash-Lite",
     "DeepSeek V3 · OpenRouter",
     "Qwen3 Coder · OpenRouter",
     "GPT-OSS 120B · Groq",
     "Qwen3 235B A22B · OpenRouter",
-    "Gemini 3.5 Flash-Lite",
-    "Codestral",
 ]
 
 # ---------- распознавание просьбы нарисовать, офлайн-запоминания и профиля ----------
@@ -403,6 +402,32 @@ FIXCSS = (
     ".dl-file-card button{padding:6px 12px;border:1px solid var(--ac);border-radius:8px;background:var(--ac);color:#fff;cursor:pointer;font-weight:600}"
 )
 
+ADMIN_CLEANUP_JS = r"""
+<script>
+(function(){
+ function removeUsersTab(){
+  document.querySelectorAll('button,a,[role="tab"],.tab,.nav-item').forEach(el=>{
+   const txt=(el.textContent||'').trim();
+   if(/^пользовател/i.test(txt)||/^users$/i.test(txt)){
+    const target=el.closest('li,div.tab,button,a')||el;
+    target.style.display='none';
+   }
+  });
+  document.querySelectorAll('[id*="user" i],[data-tab*="user" i],[data-section*="user" i]').forEach(el=>{
+   if(!el.closest('#keyGate')&&!el.closest('#nameGate')){
+    el.style.display='none';
+   }
+  });
+ }
+ if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',()=>{removeUsersTab();setInterval(removeUsersTab,1200)});
+ }else{
+  removeUsersTab();setInterval(removeUsersTab,1200);
+ }
+})();
+</script>
+"""
+
 
 def _sub(text, old, new, label):
   if old in text:
@@ -531,6 +556,12 @@ def patch_page(page):
 
 
 def patch_admin_page(ap):
+  ap = re.sub(
+      r"<button[^>]*>\s*Пользовател\w*\s*</button>|<a[^>]*>\s*Пользовател\w*\s*</a>",
+      "",
+      ap,
+      flags=re.I,
+  )
   ap = _sub(
       ap,
       "<tr><th>#</th><th>Название</th><th>Провайдер</th><th>ID модели</th><th>Тип</th><th>Ключ</th><th>Пауза</th><th>Вызовы / OK / Ош.</th><th>Замен</th><th>Статус</th></tr>",
@@ -558,6 +589,10 @@ def patch_admin_page(ap):
       "async function testAllModels(){const d=await req('/api/admin/test-models',{});$('#statusMsg').textContent=d.msg||'Проверка запущена';setTimeout(loadState,2500)}\nasync function saveJson(){",
       "админка: обработчики паузы и теста",
   )
+  if "</body>" in ap:
+    ap = ap.replace("</body>", ADMIN_CLEANUP_JS + "</body>", 1)
+  else:
+    ap = ap + ADMIN_CLEANUP_JS
   return ap
 
 
@@ -795,7 +830,10 @@ def _select_team_models(app, names, cap):
   pref_rank = {n: i for i, n in enumerate(TEAM_PREF)}
   ordered = sorted(
       live_keyed,
-      key=lambda m: (0 if m["name"] in pref_rank else 1, pref_rank.get(m["name"], 999)),
+      key=lambda m: (
+          0 if m["name"] in pref_rank else 1,
+          pref_rank.get(m["name"], 999),
+      ),
   )
   if ordered:
     return ordered[:cap]
@@ -808,7 +846,16 @@ def _select_team_models(app, names, cap):
 
 # ---------- сплочённый совет нескольких моделей ----------
 def _team_council(
-    app, job, task, history, names, editor, rounds, lang="ru", attachments=None, user_name=""
+    app,
+    job,
+    task,
+    history,
+    names,
+    editor,
+    rounds,
+    lang="ru",
+    attachments=None,
+    user_name="",
 ):
   code = app.norm_lang(lang)
   lang_name = app.LANG_CONFIG[code]["lang_name"]
@@ -839,15 +886,19 @@ def _team_council(
         f"Отвечай на {lang_name} языке, по делу, без воды и без упоминания совета или моделей. "
         f"Не используй LaTeX-команды (\\(, \\), \\[, \\], \\frac, скобки вида {{...}})."
     )
-    return m, role, app.safe(
+    return (
         m,
-        sys_m,
-        base,
-        code,
-        job,
-        max_tokens=1100,
-        allow_fallback=True,
-        user_name=user_name,
+        role,
+        app.safe(
+            m,
+            sys_m,
+            base,
+            code,
+            job,
+            max_tokens=1100,
+            allow_fallback=True,
+            user_name=user_name,
+        ),
     )
 
   with ThreadPoolExecutor(min(cap, len(models) or 1)) as ex:
@@ -943,7 +994,7 @@ def apply(app, admin=None):
     prof = getattr(app, "_current_profile", "fast")
     if prof == "code":
       code_pref = [
-          "Codestral",
+          "Gemini 3.5 Flash-Lite",
           "Qwen3 Coder · OpenRouter",
           "DeepSeek V3 · OpenRouter",
           "GPT-OSS 120B · Groq",
@@ -960,7 +1011,10 @@ def apply(app, admin=None):
       alt = app.fallbacks(m)
       if alt:
         m = alt[0]
-    return orig_safe(m, *a, **kw)
+    out, via = orig_safe(m, *a, **kw)
+    if via and hasattr(app, "record_stat"):
+      app.record_stat(m["name"], True, f"заменена на {via}", switched=False)
+    return out, via
 
   app.safe = safe
 
