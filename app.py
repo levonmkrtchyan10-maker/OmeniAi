@@ -3,7 +3,7 @@
 а в основной чат приходит только итоговый ответ.
 Запуск: python app.py  ->  http://localhost:8000   (нужен только Python 3.9+)
 """
-import json, os, re, threading, time, uuid, urllib.error, urllib.request, urllib.parse
+import json, os, re, struct, threading, time, uuid, urllib.error, urllib.request, urllib.parse, zlib
 from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +99,61 @@ def I(name, mid, fb=None):
     return dict(name=name, provider="fal", id=mid, kind="image", fallback=[fb] if fb else [])
 
 
+def F(name, provider, mid):
+    return dict(name=name, provider=provider, id=mid, kind="text")
+
+
+def P(name, mid):
+    return dict(name=name, provider="pollinations", id=mid, kind="image", fallback=[])
+
+
+FREE = [
+    F("Gemini 3.5 Flash-Lite", "gemini", "gemini-3.5-flash-lite"),
+    F("GPT-OSS 120B · Groq", "groq", "openai/gpt-oss-120b"),
+    F("GPT-OSS 20B · Groq", "groq", "openai/gpt-oss-20b"),
+    F("Qwen3.8 27B · Groq", "groq", "qwen/qwen3.8-27b"),
+    F("Nemotron 3 Ultra · OpenRouter", "openrouter", "nvidia/nemotron-3-ultra:free"),
+    F("Muse Ember 1.1 · OpenRouter", "openrouter", "meta/muse-ember-1.1:free"),
+    F("Gemma 4 26B A4B · OpenRouter", "openrouter", "google/gemma-4-26b-a4b-it:free"),
+    F("Muse Spark Open · Groq", "groq", "meta-models/muse-spark-open"),
+    F("Nemotron 3.5 Super · OpenRouter", "openrouter", "nvidia/nemotron-3.5-super-vl:free"),
+    F("Flint V1.1 · OpenRouter", "openrouter", "recursive/flint-v1.1:free"),
+    F("Nemotron 3 Nano · OpenRouter", "openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+    F("Mistral Small", "mistral", "mistral-small-latest"),
+    F("Llama 70B · Cerebras", "cerebras", "llama-3.3-70b"),
+    F("GLM Flash", "zai", "glm-4.7-flash"),
+    F("OpenRouter Auto-Free", "openrouter", "openrouter/free"),
+    F("GPT-OSS 120B · OpenRouter", "openrouter", "openai/gpt-oss-120b:free"),
+    F("Gemma 4 31B · OpenRouter", "openrouter", "google/gemma-4-31b-it:free"),
+    F("Qwen3 Next 80B · OpenRouter", "openrouter", "qwen/qwen3-next-80b-a3b-instruct:free"),
+    F("Llama 3.3 70B · OpenRouter", "openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
+    # +20 умных моделей разных семейств и провайдеров
+    F("DeepSeek R1 · OpenRouter", "openrouter", "deepseek/deepseek-r1:free"),
+    F("DeepSeek V3 · OpenRouter", "openrouter", "deepseek/deepseek-chat-v3-0324:free"),
+    F("Qwen3 235B A22B · OpenRouter", "openrouter", "qwen/qwen3-235b-a22b:free"),
+    F("Llama 4 Scout · Groq", "groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
+    F("Llama 4 Maverick · OpenRouter", "openrouter", "meta-llama/llama-4-maverick:free"),
+    F("Mistral Nemo · OpenRouter", "openrouter", "mistralai/mistral-nemo:free"),
+    F("GLM-4.5 Air · OpenRouter", "openrouter", "z-ai/glm-4.5-air:free"),
+    F("Kimi K2 · OpenRouter", "openrouter", "moonshotai/kimi-k2:free"),
+    F("Gemma 3 27B · OpenRouter", "openrouter", "google/gemma-3-27b-it:free"),
+    F("Phi-4 Reasoning · OpenRouter", "openrouter", "microsoft/phi-4-reasoning:free"),
+    F("Hermes 3 70B · OpenRouter", "openrouter", "nousresearch/hermes-3-llama-3.1-70b:free"),
+    F("Qwen3 Coder · OpenRouter", "openrouter", "qwen/qwen3-coder:free"),
+    F("DeepSeek V3.1 · Groq", "groq", "deepseek-r1-distill-llama-70b"),
+    F("Mistral Medium", "mistral", "mistral-medium-latest"),
+    F("Codestral", "mistral", "codestral-latest"),
+    F("Llama 3.1 8B · Cerebras", "cerebras", "llama3.1-8b"),
+    F("Qwen3 32B · Cerebras", "cerebras", "qwen-3-32b"),
+    F("GLM-4.6", "zai", "glm-4.6"),
+    F("Kimi K2 Instruct · Groq", "groq", "moonshotai/kimi-k2-instruct"),
+    F("Gemma 4 12B · OpenRouter", "openrouter", "google/gemma-4-12b-it:free"),
+    P("Картинки Pollinations (без ключа)", "flux"),
+    P("3D-рендер Pollinations (без ключа)", "flux-3d"),
+    P("GPT-Image Pollinations (без ключа)", "gptimage"),
+    P("Seedream Pollinations (без ключа)", "seedream"),
+]
+
 PAID = [
     T("Claude Fable 5.2", "anthropic", "claude-fable-5-2"),
     T("GPT-6.2 Astra", "openai", "gpt-6.2-astra"),
@@ -132,40 +187,6 @@ PAID = [
     I("Reve AI", "fal-ai/reve/text-to-image"),
 ]
 
-
-def F(name, provider, mid):
-    return dict(name=name, provider=provider, id=mid, kind="text")
-
-
-def P(name, mid):
-    return dict(name=name, provider="pollinations", id=mid, kind="image", fallback=[])
-
-
-FREE = [
-    F("Gemini 3.5 Flash-Lite", "gemini", "gemini-3.5-flash-lite"),
-    F("GPT-OSS 120B · Groq", "groq", "openai/gpt-oss-120b"),
-    F("GPT-OSS 20B · Groq", "groq", "openai/gpt-oss-20b"),
-    F("Qwen3.8 27B · Groq", "groq", "qwen/qwen3.8-27b"),
-    F("Nemotron 3 Ultra · OpenRouter", "openrouter", "nvidia/nemotron-3-ultra:free"),
-    F("Muse Ember 1.1 · OpenRouter", "openrouter", "meta/muse-ember-1.1:free"),
-    F("Gemma 4 26B A4B · OpenRouter", "openrouter", "google/gemma-4-26b-a4b-it:free"),
-    F("Muse Spark Open · Groq", "groq", "meta-models/muse-spark-open"),
-    F("Nemotron 3.5 Super · OpenRouter", "openrouter", "nvidia/nemotron-3.5-super-vl:free"),
-    F("Flint V1.1 · OpenRouter", "openrouter", "recursive/flint-v1.1:free"),
-    F("Nemotron 3 Nano · OpenRouter", "openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
-    F("Mistral Small", "mistral", "mistral-small-latest"),
-    F("Llama 70B · Cerebras", "cerebras", "llama-3.3-70b"),
-    F("GLM Flash", "zai", "glm-4.7-flash"),
-    F("OpenRouter Auto-Free", "openrouter", "openrouter/free"),
-    F("GPT-OSS 120B · OpenRouter", "openrouter", "openai/gpt-oss-120b:free"),
-    F("Gemma 4 31B · OpenRouter", "openrouter", "google/gemma-4-31b-it:free"),
-    F("Qwen3 Next 80B · OpenRouter", "openrouter", "qwen/qwen3-next-80b-a3b-instruct:free"),
-    F("Llama 3.3 70B · OpenRouter", "openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
-    P("Картинки Pollinations (без ключа)", "flux"),
-    P("3D-рендер Pollinations (без ключа)", "flux-3d"),
-    P("GPT-Image Pollinations (без ключа)", "gptimage"),
-    P("Seedream Pollinations (без ключа)", "seedream"),
-]
 DEFAULT = FREE
 KEYS = {
     "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
@@ -181,11 +202,33 @@ BASES = {
     "cerebras": "https://api.cerebras.ai/v1"
 }
 
+STATS_LOCK = threading.Lock()
+MODEL_STATS = {}
+
+
+def record_stat(name: str, ok: bool, detail: str = "", switched: bool = False):
+    with STATS_LOCK:
+        st = MODEL_STATS.setdefault(name, {"calls": 0, "ok": 0, "err": 0, "switches": 0, "last_status": "ожидание", "last_ts": 0})
+        st["calls"] += 1
+        if ok:
+            st["ok"] += 1
+            st["last_status"] = "OK"
+        else:
+            st["err"] += 1
+            st["last_status"] = (detail or "ошибка")[:140]
+        if switched:
+            st["switches"] += 1
+        st["last_ts"] = time.time()
+
 
 def load():
     if not os.path.exists(CFG):
         json.dump(DEFAULT, open(CFG, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     return json.load(open(CFG, encoding="utf-8"))
+
+
+def save_models_cfg(items):
+    json.dump(items, open(CFG, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
 
 def has_key(m):
@@ -249,8 +292,13 @@ DEAD = {}
 DEAD_FOR = int(os.environ.get("DEAD_FOR", "120"))
 
 
+def dead_left(m):
+    rem = DEAD_FOR - (time.time() - DEAD.get(m["name"], 0))
+    return max(0, int(rem))
+
+
 def is_dead(m):
-    return (time.time() - DEAD.get(m["name"], 0)) < DEAD_FOR
+    return dead_left(m) > 0
 
 
 class Soft(Exception):
@@ -291,7 +339,7 @@ def ask_checked(m, system, prompt, lang="ru", max_tokens=1000, user_name=""):
         body = e.read().decode("utf-8", "ignore")[:300].lower()
         if e.code == 404 or "model_not_found" in body or "no longer available" in body:
             raise Soft(body or f"http {e.code}", cooldown=3600)
-        if e.code in (402, 403, 429, 500, 502, 503, 504, 529) or "1010" in body or (
+        if e.code in (401, 402, 403, 429, 500, 502, 503, 504, 529) or "1010" in body or (
                 e.code in (400, 403) and any(w in body for w in QUOTA_WORDS)):
             raise Soft(body or f"http {e.code}")
         raise Exception("HTTP %d: %s" % (e.code, body[:120]))
@@ -310,7 +358,7 @@ def fallbacks(m):
             pref.index(x["name"]) if x["name"] in pref else 0,
             0 if x.get("provider") != m.get("provider") else 1,
         ),
-    )[:2]
+    )[:8]
 
 
 def safe(m, system, prompt, lang="ru", job=None, max_tokens=1000, allow_fallback=True, user_name=""):
@@ -324,14 +372,19 @@ def safe(m, system, prompt, lang="ru", job=None, max_tokens=1000, allow_fallback
             out = ask_checked(c, system, prompt, lang, max_tokens=max_tokens, user_name=user_name).strip()
             if is_cancelled(job):
                 return "(отменено)", None
+            record_stat(c["name"], True, "OK", switched=(c is not m))
             if c is not m:
-                print("[замена] %s -> %s" % (m["name"], c["name"]), flush=True)
+                print("[тихая замена] %s -> %s" % (m["name"], c["name"]), flush=True)
             return out, c["name"] if c is not m else None
         except Soft as why:
-            print("[недоступна] %s: %s" % (c["name"], str(why)[:120]), flush=True)
+            msg = str(why)[:120]
+            record_stat(c["name"], False, msg or "лимит/пауза")
+            print("[недоступна] %s: %s" % (c["name"], msg), flush=True)
             cd = why.cooldown or DEAD_FOR
             DEAD[c["name"]] = time.time() + max(0, cd - DEAD_FOR)
         except Exception as e:
+            err_msg = str(e)[:140]
+            record_stat(c["name"], False, err_msg)
             if not allow_fallback or c is m:
                 return "[ошибка: %s]" % str(e)[:200], None
             DEAD[c["name"]] = time.time()
@@ -369,6 +422,8 @@ def make_images(job, task, names, lang="ru", user_name=""):
         return
     models = [m for m in load() if m["name"] in names and has_key(m) and m.get("kind") == "image"]
     if not models:
+        models = [m for m in load() if has_key(m) and m.get("kind") == "image"]
+    if not models:
         job["final"] = "Генератор картинок не подключён."
         job["done"] = True
         return
@@ -383,7 +438,7 @@ def make_images(job, task, names, lang="ru", user_name=""):
             lang,
             job,
             max_tokens=140,
-            allow_fallback=False,
+            allow_fallback=True,
             user_name=user_name,
         )[0]
         if t and not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты") and t != "(отменено)":
@@ -394,7 +449,7 @@ def make_images(job, task, names, lang="ru", user_name=""):
         return
     selected = models[:1]
     with ThreadPoolExecutor(1) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=False, user_name=user_name)[0]), selected))
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=True, user_name=user_name)[0]), selected))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -408,14 +463,14 @@ def make_images(job, task, names, lang="ru", user_name=""):
 EDITOR_PREF = [
     "Gemini 3.5 Flash-Lite",
     "GPT-OSS 20B · Groq",
-    "GPT-OSS 120B · Groq",
+    "DeepSeek V3 · OpenRouter",
     "Qwen3.8 27B · Groq",
 ]
 FAST_PREF = [
     "Gemini 3.5 Flash-Lite",
     "GPT-OSS 20B · Groq",
+    "DeepSeek V3 · OpenRouter",
     "Qwen3.8 27B · Groq",
-    "GPT-OSS 120B · Groq",
 ]
 COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "2"))
 
@@ -459,6 +514,7 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
                 code,
                 job,
                 max_tokens=500,
+                allow_fallback=True,
                 user_name=uname,
             )[0]
             job["final"] = "Запрос отменён." if is_cancelled(job) else ans
@@ -489,15 +545,16 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
     answers = {}
     ev.append({"who": "Комната", "text": "Совет: участники готовят ответы"})
     with ThreadPoolExecutor(min(2, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850, allow_fallback=False, user_name=user_name)), models))
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850, allow_fallback=True, user_name=user_name)), models))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
         return
     for m, (t, via) in res:
-        ev.append({"who": m["name"], "text": t, "via": via})
+        label = f"{m['name']} → {via}" if via else m["name"]
+        ev.append({"who": label, "text": t, "via": via})
         if not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты"):
-            answers[m["name"]] = t
+            answers[label] = t
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -519,10 +576,39 @@ def council(job, task, history, names, editor, rounds, lang="ru", attachments=No
             code,
             job,
             max_tokens=1500,
-            allow_fallback=False,
+            allow_fallback=True,
             user_name=user_name,
         )[0]
     job["done"] = True
+
+
+def build_admin_snapshot():
+    items = []
+    for m in load():
+        st = MODEL_STATS.get(m["name"], {})
+        items.append({
+            **m,
+            "key": has_key(m),
+            "dead": is_dead(m),
+            "dead_left": dead_left(m),
+            "calls": st.get("calls", 0),
+            "ok": st.get("ok", 0),
+            "err": st.get("err", 0),
+            "switches": st.get("switches", 0),
+            "last_status": st.get("last_status", "ожидание"),
+        })
+    with JOBS_LOCK:
+        jobs_info = [
+            {"id": jid, "done": j.get("done"), "cancel": j.get("cancel"), "events": len(j.get("events", [])), "names": j.get("names", [])}
+            for jid, j in list(JOBS.items())[-25:]
+        ]
+    return {
+        "models": items,
+        "dead_for": DEAD_FOR,
+        "council_max": COUNCIL_MAX,
+        "active_jobs": len([j for j in jobs_info if not j["done"]]),
+        "jobs": jobs_info,
+    }
 
 
 class H(BaseHTTPRequestHandler):
@@ -544,6 +630,8 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
         if u.path == "/":
             return self.send(PAGE, ctype="text/html")
+        if u.path == "/admin":
+            return self.send(ADMIN_PAGE, ctype="text/html")
         if u.path == "/manifest.json":
             return self.send({"name": "Syntrating", "short_name": "Syntrating", "start_url": "/",
                               "display": "standalone", "background_color": "#f4f5f8", "theme_color": "#3b4cca",
@@ -561,7 +649,9 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return self.send({"error": "auth"}, 401)
         if u.path == "/api/models":
-            return self.send([dict(m, key=has_key(m)) for m in load()])
+            return self.send([dict(m, key=has_key(m), dead=is_dead(m), dead_left=dead_left(m)) for m in load()])
+        if u.path == "/api/admin/state":
+            return self.send(build_admin_snapshot())
         if u.path == "/api/job":
             j = JOBS.get(q["id"][0], {"events": [], "done": True, "final": "Задача не найдена"})
             s = int(q.get("since", ["0"])[0])
@@ -579,6 +669,19 @@ class H(BaseHTTPRequestHandler):
             return self.send({"ok": False, "error": "Неверный ключ доступа"}, 401)
         if not self.authed():
             return self.send({"error": "auth"}, 401)
+        if self.path == "/api/admin/reset-dead":
+            DEAD.clear()
+            return self.send({"ok": True, **build_admin_snapshot()})
+        if self.path == "/api/admin/restore-github":
+            save_models_cfg(DEFAULT)
+            DEAD.clear()
+            return self.send({"ok": True, **build_admin_snapshot()})
+        if self.path == "/api/admin/save-models":
+            items = d.get("models")
+            if isinstance(items, list):
+                save_models_cfg(items)
+                return self.send({"ok": True, **build_admin_snapshot()})
+            return self.send({"ok": False, "error": "Неверный формат списка"}, 400)
         if self.path == "/api/ask":
             jid = uuid.uuid4().hex
             with JOBS_LOCK:
@@ -600,7 +703,6 @@ class H(BaseHTTPRequestHandler):
         self.send("not found", 404, "text/plain")
 
 
-import struct, zlib
 _PNG = {}
 
 
@@ -647,18 +749,26 @@ LOGO_CENTER_SVG = (
     '</svg>'
 )
 
+FONT_HEAD = (
+    '<link rel="preconnect" href="https://fonts.googleapis.com">'
+    '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+    '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">'
+)
+
 PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#3b4cca"><meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Syntrating">
+""" + FONT_HEAD + r"""
 <link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="icon" href="/icon.svg"><title>Syntrating</title>
 <style>
-:root{--bg:#f4f5f8;--pn:#fff;--tx:#151a26;--mu:#667085;--ln:#e3e6ec;--ac:#3b4cca;--as:#eceefc;--ok:#1a9d6b;--er:#d1394a}
+:root{--bg:#f4f5f8;--pn:#fff;--tx:#151a26;--mu:#667085;--ln:#e3e6ec;--ac:#3b4cca;--as:#eceefc;--ok:#1a9d6b;--er:#d1394a;--font-sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--font-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1219;--pn:#171b24;--tx:#e9ecf3;--mu:#8e98aa;--ln:#272d3a;--ac:#8a9bff;--as:#1d2440}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;margin:0}
-body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-button,input{font:inherit;color:inherit}
+body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:400 15.5px/1.6 var(--font-sans);letter-spacing:-0.006em;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+button,input,textarea{font-family:var(--font-sans);color:inherit}
+code,pre{font-family:var(--font-mono)}
 button{cursor:pointer}
 .ico{width:20px;height:20px;display:block;flex-shrink:0}
 .gate{position:fixed;inset:0;z-index:80;background:var(--bg);display:none;align-items:center;justify-content:center;padding:20px}
@@ -676,7 +786,7 @@ button{cursor:pointer}
 .brand i{width:28px;height:28px;border-radius:9px;background:conic-gradient(from 200deg,#3b4cca,#18a0a0,#c14fd0,#3b4cca)}
 .user-badge{font-size:13px;color:var(--mu);background:var(--bg);border:1px solid var(--ln);border-radius:12px;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
 .user-badge b{color:var(--tx);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.link-mini{border:0;background:none;color:var(--ac);font-size:12px;padding:0;flex-shrink:0}
+.link-mini{border:0;background:none;color:var(--ac);font-size:12px;padding:0;flex-shrink:0;text-decoration:none}
 .sec{font-size:13px;color:var(--mu);margin-bottom:8px}
 .hist-list{display:flex;flex-direction:column;gap:6px;overflow-y:auto;max-height:52vh}
 .hitem{width:100%;text-align:left;padding:10px 12px;border:1px solid var(--ln);border-radius:12px;background:var(--bg);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -708,8 +818,8 @@ header b{flex:1}header button{background:none;border:0;padding:4px 8px;display:f
 @keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .a.typing::after{content:"";display:inline-block;width:7px;height:1.05em;margin-left:3px;vertical-align:-2px;background:var(--ac);border-radius:2px;animation:blink .85s steps(1) infinite}
 @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
-.a pre{white-space:pre;overflow-x:auto;background:var(--pn);border:1px solid var(--ln);border-radius:10px;padding:10px;font-size:14px}
-.a code{background:var(--as);padding:1px 5px;border-radius:5px;font-size:.92em}.a pre code{background:none;padding:0}
+.a pre{white-space:pre;overflow-x:auto;background:var(--pn);border:1px solid var(--ln);border-radius:10px;padding:10px;font-size:13.5px;line-height:1.5}
+.a code{background:var(--as);padding:1px 5px;border-radius:5px;font-size:.9em}.a pre code{background:none;padding:0}
 .a h4{margin:10px 0 2px;font-size:16px}.a ul{margin:4px 0;padding-left:22px}
 .tools{display:flex;gap:8px;margin-bottom:6px}.tools button{background:none;border:0;color:var(--mu);font-size:13px;padding:4px 0}
 .room{border:1px solid var(--ln);background:var(--pn);border-radius:14px;overflow:hidden}
@@ -742,7 +852,7 @@ header b{flex:1}header button{background:none;border:0;padding:4px 8px;display:f
 .attach-menu.open{display:flex}
 .attach-menu button{border:0;background:transparent;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;text-align:left;font-size:14px}
 .attach-menu button:hover{background:var(--as)}
-textarea{flex:1;resize:none;max-height:40vh;padding:12px 14px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none}
+textarea{flex:1;resize:none;max-height:40vh;padding:12px 14px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font-size:15.5px;line-height:1.45;outline:none}
 textarea:focus{border-color:var(--ac)}
 #b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;flex-shrink:0;display:flex;align-items:center;justify-content:center}
 #b.cancel{background:var(--er)}
@@ -789,7 +899,7 @@ textarea:focus{border-color:var(--ac)}
   </div>
  </div>
  <div class="drawer-foot">
-  <span class="foot-label" id="footLabel">Язык и время</span>
+  <a href="/admin" class="link-mini" style="font-size:13px">Админ-панель</a>
   <button type="button" id="gear" onclick="toggleLang(event)" aria-label="Язык и время">
    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
   </button>
@@ -1087,7 +1197,7 @@ const tr=()=>I18N[cfg.lang]||I18N.ru;
 function applyLangUI(){
  const d=tr();
  document.documentElement.lang=cfg.lang;
- $('#t').placeholder=d.ph;$('#newBtn').textContent=d.newChat;$('#histSec').textContent=d.histSec;$('#footLabel').textContent=d.footLabel;
+ $('#t').placeholder=d.ph;$('#newBtn').textContent=d.newChat;$('#histSec').textContent=d.histSec;
  $('#addPhotoLbl').textContent=d.addPhoto;$('#addFileLbl').textContent=d.addFile;
  document.querySelectorAll('#langPop button').forEach(b=>b.classList.toggle('on',b.dataset.lang===cfg.lang));
  renderHistory();render();
@@ -1233,3 +1343,129 @@ api('/api/models').then(ms=>{models=ms}).catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
 """
+
+ADMIN_PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+""" + FONT_HEAD + r"""
+<title>Syntrating · Админ-панель</title>
+<style>
+:root{--bg:#f4f5f8;--pn:#fff;--tx:#151a26;--mu:#667085;--ln:#e3e6ec;--ac:#3b4cca;--as:#eceefc;--ok:#1a9d6b;--er:#d1394a;--wa:#b56b00;--font-sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--font-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1219;--pn:#171b24;--tx:#e9ecf3;--mu:#8e98aa;--ln:#272d3a;--ac:#8a9bff;--as:#1d2440;--wa:#e5a93c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:400 14.5px/1.55 var(--font-sans);-webkit-font-smoothing:antialiased}
+code,pre{font-family:var(--font-mono)}
+.wrap{max-width:1180px;margin:0 auto;padding:20px 16px 48px;display:flex;flex-direction:column;gap:16px}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.top h1{margin:0;font-size:20px}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+button,a.btn{font:600 13.5px/1 var(--font-sans);padding:10px 14px;border-radius:11px;border:1px solid var(--ln);background:var(--pn);color:var(--tx);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+button.pri{background:var(--ac);border-color:var(--ac);color:#fff}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.card{background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:12px 14px}
+.card small{display:block;color:var(--mu);font-size:12px}
+.card b{font-size:20px;margin-top:4px;display:block}
+.tbl-wrap{background:var(--pn);border:1px solid var(--ln);border-radius:14px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:9px 11px;border-bottom:1px solid var(--ln);text-align:left;white-space:nowrap}
+th{color:var(--mu);font-weight:600;background:var(--bg)}
+tr:last-child td{border-bottom:0}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
+.pill.ok{background:rgba(26,157,107,.14);color:var(--ok)}
+.pill.er{background:rgba(209,57,74,.14);color:var(--er)}
+.pill.wa{background:rgba(181,107,0,.15);color:var(--wa)}
+textarea{width:100%;min-height:220px;background:var(--pn);color:var(--tx);border:1px solid var(--ln);border-radius:14px;padding:12px;font:12.5px/1.5 var(--font-mono)}
+.msg{font-size:13px;color:var(--ok);min-height:18px}
+</style></head><body>
+<div class="wrap">
+ <div class="top">
+  <h1>Syntrating · Полная админ-панель</h1>
+  <div class="actions">
+   <a class="btn" href="/">← В чат</a>
+   <button onclick="loadState()">Обновить</button>
+   <button class="pri" onclick="resetDead()">Сбросить паузы моделей</button>
+   <button onclick="restoreGitHub()">Вернуть список из GitHub</button>
+  </div>
+ </div>
+ <div id="cards" class="cards"></div>
+ <div class="tbl-wrap">
+  <table>
+   <thead>
+    <tr><th>#</th><th>Название</th><th>Провайдер</th><th>ID модели</th><th>Тип</th><th>Ключ</th><th>Пауза</th><th>Вызовы / OK / Ош.</th><th>Замен</th><th>Статус</th></tr>
+   </thead>
+   <tbody id="tbody"></tbody>
+  </table>
+ </div>
+ <div>
+  <div style="margin-bottom:6px;font-weight:600">Редактор models.json</div>
+  <textarea id="jsonBox"></textarea>
+  <div style="margin-top:8px;display:flex;align-items:center;gap:12px">
+   <button class="pri" onclick="saveJson()">Сохранить models.json</button>
+   <span id="statusMsg" class="msg"></span>
+  </div>
+ </div>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+let pass=localStorage.pass||'';
+async function req(p,body){
+ const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Pass':pass},body:body?JSON.stringify(body):undefined});
+ if(r.status===401){const x=prompt('Ключ доступа (ACCESS_PASSWORD)');if(x===null)throw 0;pass=x;localStorage.pass=x;return req(p,body)}
+ return r.json();
+}
+function paint(d){
+ const ms=d.models||[];
+ const withKey=ms.filter(m=>m.key).length;
+ const deadCnt=ms.filter(m=>m.dead).length;
+ $('#cards').innerHTML=`
+  <div class="card"><small>Всего моделей</small><b>${ms.length}</b></div>
+  <div class="card"><small>С подключённым ключом</small><b>${withKey}</b></div>
+  <div class="card"><small>На паузе (лимиты)</small><b>${deadCnt}</b></div>
+  <div class="card"><small>Активных задач</small><b>${d.active_jobs||0}</b></div>
+  <div class="card"><small>Пауза / Совет макс.</small><b>${d.dead_for}с / ${d.council_max}</b></div>`;
+ $('#tbody').innerHTML=ms.map((m,i)=>`<tr>
+  <td>${i+1}</td>
+  <td><b>${esc(m.name)}</b></td>
+  <td>${esc(m.provider)}</td>
+  <td><code>${esc(m.id)}</code></td>
+  <td>${esc(m.kind||'text')}</td>
+  <td><span class="pill ${m.key?'ok':'er'}">${m.key?'Есть':'Нет'}</span></td>
+  <td><span class="pill ${m.dead?'wa':'ok'}">${m.dead?('Пауза '+m.dead_left+'с'):'Активна'}</span></td>
+  <td>${m.calls||0} / ${m.ok||0} / ${m.err||0}</td>
+  <td>${m.switches||0}</td>
+  <td>${esc(m.last_status||'ожидание')}</td>
+ </tr>`).join('');
+ $('#jsonBox').value=JSON.stringify(ms.map(({name,provider,id,kind,fallback,base_url})=>{
+  const o={name,provider,id,kind:kind||'text'};
+  if(fallback&&fallback.length)o.fallback=fallback;
+  if(base_url)o.base_url=base_url;
+  return o;
+ }),null,2);
+}
+async function loadState(){paint(await req('/api/admin/state'));$('#statusMsg').textContent='Данные обновлены'}
+async function resetDead(){paint(await req('/api/admin/reset-dead',{}));$('#statusMsg').textContent='Паузы моделей сброшены'}
+async function restoreGitHub(){paint(await req('/api/admin/restore-github',{}));$('#statusMsg').textContent='Список возвращён из GitHub'}
+async function saveJson(){
+ try{
+  const parsed=JSON.parse($('#jsonBox').value);
+  paint(await req('/api/admin/save-models',{models:parsed}));
+  $('#statusMsg').textContent='models.json сохранён';
+ }catch(e){$('#statusMsg').textContent='Ошибка JSON: '+e.message}
+}
+loadState().catch(()=>{});
+</script></body></html>
+"""
+
+
+def run_server():
+    port = int(os.environ.get("PORT", "8000"))
+    pw = os.environ.get("ACCESS_PASSWORD")
+    if pw:
+        print(f"[Syntrating] Ключ доступа активен: {pw}", flush=True)
+    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+    print(f"[Syntrating] Запущен на http://0.0.0.0:{port}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    run_server()
