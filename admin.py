@@ -1,13 +1,13 @@
 """Админ-панель Syntrating.
 
-Подключается к вашему app.py без его переписывания (см. main.py): добавляет
+Подключается к app.py без его переписывания (см. main.py): добавляет
   /admin                  страница админ-панели (вход по ADMIN_PASSWORD)
   /api/report             жалоба от пользователя (кнопка «Пожаловаться»)
   /api/client-error       автоматическое сообщение об ошибке в браузере
   /api/admin/data|action  данные и действия панели (только с паролем админа)
 Пароли пользователей хранятся только в виде хеша (PBKDF2): показать их нельзя ни вам, ни кому-либо.
 """
-import hashlib, hmac, json, os, secrets, threading, time, urllib.parse, urllib.request
+import atexit, hashlib, hmac, json, os, secrets, signal, sys, threading, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.environ.get("DATA_FILE", os.path.join(HERE, "data.json"))
@@ -20,30 +20,122 @@ RAW_HAS_KEY = None
 DATA = {"users": [], "reports": [], "events": [], "disabled": []}
 
 
-# ---------- хранилище ----------
+# ---------- хранилище: файл или постоянная база Upstash Redis ----------
+DB_KEYS = ("users", "reports", "events", "disabled")
+R_URL = (os.environ.get("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
+R_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or ""
+REMOTE = bool(R_URL and R_TOKEN)
+PREFIX = os.environ.get("DB_PREFIX", "syntrating:")
+SAVE_EVERY = float(os.environ.get("SAVE_EVERY", "5"))
+RUNTIME = os.path.join(HERE, "models.runtime.json")
+ORIG_CFG = None
+LAST = {}
+STORE = {"mode": "upstash" if REMOTE else "file", "ready": False, "error": ""}
+_timer = None
+
+
+def _r(*cmd):
+    req = urllib.request.Request(R_URL, json.dumps(list(cmd)).encode(), {
+        "Authorization": "Bearer " + R_TOKEN, "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        d = json.load(resp)
+    if d.get("error"):
+        raise RuntimeError(d["error"])
+    return d.get("result")
+
+
+def _err(e):
+    STORE["error"] = "%s: %s" % (type(e).__name__, str(e)[:100])
+    print("[admin] хранилище:", STORE["error"], flush=True)
+
+
 def _load():
+    if REMOTE:
+        try:
+            _r("PING")
+            for k in DB_KEYS:
+                raw = _r("GET", PREFIX + k)
+                if raw:
+                    DATA[k] = json.loads(raw)
+                    LAST[k] = raw
+            raw_stats = _r("GET", PREFIX + "stats")
+            if raw_stats:
+                STATS.update(json.loads(raw_stats))
+                LAST["stats"] = raw_stats
+            STORE["ready"], STORE["error"] = True, ""
+            print("[admin] Upstash подключён успешно.", flush=True)
+            return
+        except Exception as e:
+            _err(e)
+            print("[admin] Upstash недоступен: изменения не будут записаны в него, чтобы не затереть данные.", flush=True)
     try:
         with open(DATA_FILE, encoding="utf-8") as f:
-            DATA.update(json.load(f))
+            loaded = json.load(f)
+            for k in DB_KEYS:
+                if k in loaded:
+                    DATA[k] = loaded[k]
+            if "stats" in loaded and isinstance(loaded["stats"], dict):
+                STATS.update(loaded["stats"])
     except Exception:
         pass
 
 
+def _schedule(delay):
+    global _timer
+    with LOCK:
+        if _timer is None:
+            _timer = threading.Timer(delay, _flush)
+            _timer.daemon = True
+            _timer.start()
+
+
 def _save():
+    _schedule(SAVE_EVERY if REMOTE else 1.0)
+
+
+def _flush():
+    global _timer
+    with LOCK:
+        if _timer is not None:
+            _timer.cancel()
+            _timer = None
+        snap = {k: json.dumps(DATA[k], ensure_ascii=False) for k in DB_KEYS}
+        snap["stats"] = json.dumps(STATS, ensure_ascii=False)
     try:
         tmp = DATA_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(DATA, f, ensure_ascii=False)
+            f.write("{" + ",".join("%s:%s" % (json.dumps(k), v) for k, v in snap.items()) + "}")
         os.replace(tmp, DATA_FILE)
     except Exception as e:
-        print("[admin] не удалось сохранить данные:", str(e)[:100], flush=True)
+        print("[admin] не удалось записать файл:", str(e)[:100], flush=True)
+    if REMOTE and STORE["ready"]:
+        failed = False
+        for k, v in snap.items():
+            if LAST.get(k) != v:
+                try:
+                    _r("SET", PREFIX + k, v)
+                    LAST[k] = v
+                    STORE["error"] = ""
+                except Exception as e:
+                    failed = True
+                    _err(e)
+        if failed:
+            _schedule(20)
+
+
+atexit.register(_flush)
 
 
 def log_event(kind, model="", text=""):
     with LOCK:
-        DATA["events"].append({"ts": time.time(), "kind": kind, "model": model, "text": str(text)[:400]})
+        text = str(text)[:400]
+        last = DATA["events"][-1] if DATA["events"] else None
+        if last and last["kind"] == kind and last["model"] == model and last["text"] == text and time.time() - last["ts"] < 60:
+            return
+        DATA["events"].append({"ts": time.time(), "kind": kind, "model": model, "text": text})
         del DATA["events"][:-300]
-        _save()
+    _save()
 
 
 def notify(text):
@@ -113,30 +205,45 @@ def mask_ip(ip):
     return ".".join(p[:3] + ["x"]) if len(p) == 4 else ip[:20]
 
 
+def _prune_bucket(bucket, ip, t, window):
+    recent = [x for x in bucket.get(ip, []) if t - x < window]
+    if recent:
+        bucket[ip] = recent
+    else:
+        bucket.pop(ip, None)
+    if len(bucket) > 2000:
+        for k in list(bucket.keys())[:500]:
+            if not [x for x in bucket.get(k, []) if t - x < window]:
+                bucket.pop(k, None)
+    return recent
+
+
 def admin_state(h):
     """'off' (пароль не задан), 'locked', True или False."""
     pw = os.environ.get("ADMIN_PASSWORD")
     if not pw:
         return "off"
     ip, t = ip_of(h), time.time()
-    recent = [x for x in FAILS.get(ip, []) if t - x < 900]
-    FAILS[ip] = recent
-    if len(recent) >= 8:
-        return "locked"
-    ok = hmac.compare_digest((h.headers.get("X-Admin") or "").encode("utf-8", "replace"), pw.encode("utf-8"))
-    if not ok:
-        recent.append(t)
-    return ok
+    with LOCK:
+        recent = _prune_bucket(FAILS, ip, t, 900)
+        if len(recent) >= 8:
+            return "locked"
+        ok = hmac.compare_digest((h.headers.get("X-Admin") or "").encode("utf-8", "replace"), pw.encode("utf-8"))
+        if not ok:
+            recent.append(t)
+            FAILS[ip] = recent
+        return ok
 
 
 def rate_ok(ip, limit=10, window=600):
     t = time.time()
-    recent = [x for x in RATE.get(ip, []) if t - x < window]
-    RATE[ip] = recent
-    if len(recent) >= limit:
-        return False
-    recent.append(t)
-    return True
+    with LOCK:
+        recent = _prune_bucket(RATE, ip, t, window)
+        if len(recent) >= limit:
+            return False
+        recent.append(t)
+        RATE[ip] = recent
+        return True
 
 
 def read_json(h, limit=30000):
@@ -148,7 +255,7 @@ def read_json(h, limit=30000):
 
 # ---------- жалобы и ошибки от пользователей ----------
 def _report(h, kind):
-    if not APP.H.authed(h):
+    if not h.authed():
         h.send({"error": "auth"}, 401)
         return True
     ip = ip_of(h)
@@ -180,23 +287,32 @@ def snapshot():
     app, now = APP, time.time()
     cool = []
     models = []
+    with LOCK:
+        dead_snap = dict(app.DEAD)
+        disabled_snap = set(DATA["disabled"])
+        asks_count = STATS["asks"]
+        reports_copy = list(DATA["reports"])
+        events_copy = list(DATA["events"])
+        users_copy = list(DATA["users"])
     for m in app.load():
-        left = int(getattr(app, "DEAD_FOR", 600) - (now - app.DEAD.get(m["name"], 0)))
+        left = int(getattr(app, "DEAD_FOR", 600) - (now - dead_snap.get(m["name"], 0)))
         if left > 0:
             cool.append({"name": m["name"], "left": left})
         models.append({"name": m["name"], "provider": m["provider"], "id": m["id"], "kind": m.get("kind", "text"),
-                       "key": bool(RAW_HAS_KEY(m)), "disabled": m["name"] in DATA["disabled"]})
-    ev24 = [e for e in DATA["events"] if now - e["ts"] < 86400]
-    ov = {"asks": STATS["asks"], "uptime": int(now - START),
-          "reports_new": sum(1 for r in DATA["reports"] if r["status"] == "new"),
-          "reports_total": len(DATA["reports"]),
+                       "key": bool(RAW_HAS_KEY(m)), "disabled": m["name"] in disabled_snap})
+    ev24 = [e for e in events_copy if now - e["ts"] < 86400]
+    ov = {"asks": asks_count, "uptime": int(now - START),
+          "reports_new": sum(1 for r in reports_copy if r["status"] == "new"),
+          "reports_total": len(reports_copy),
           "errors_24h": sum(1 for e in ev24 if e["kind"] in ("error", "client_error")),
           "limits_24h": sum(1 for e in ev24 if e["kind"] == "limit"),
-          "users_total": len(DATA["users"]), "users_blocked": sum(1 for u in DATA["users"] if u["blocked"]),
+          "users_total": len(users_copy), "users_blocked": sum(1 for u in users_copy if u["blocked"]),
           "models_ready": sum(1 for m in models if m["key"] and not m["disabled"]), "models_total": len(models),
-          "cooldown": cool, "telegram": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))}
-    return {"overview": ov, "reports": DATA["reports"][::-1], "events": DATA["events"][::-1],
-            "users": [public_user(u) for u in DATA["users"]], "models": models,
+          "cooldown": cool, "storage": STORE["mode"], "storage_ok": STORE["ready"] or not REMOTE,
+          "storage_error": STORE["error"], "models_custom": APP.CFG == RUNTIME,
+          "telegram": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))}
+    return {"overview": ov, "reports": reports_copy[::-1], "events": events_copy[::-1],
+            "users": [public_user(u) for u in users_copy], "models": models,
             "providers": sorted(list(app.KEYS) + ["pollinations"])}
 
 
@@ -249,6 +365,8 @@ def act(d):
                 m["fallback"] = []
             models.append(m)
             _write_models(models)
+        elif a == "models_reset":
+            _models_reset()
         elif a == "model_delete":
             models = [m for m in APP.load() if m["name"] != d.get("name")]
             _write_models(models)
@@ -261,8 +379,27 @@ def act(d):
 
 
 def _write_models(models):
-    with open(APP.CFG, "w", encoding="utf-8") as f:
+    APP.CFG = RUNTIME
+    with open(RUNTIME, "w", encoding="utf-8") as f:
         json.dump(models, f, ensure_ascii=False, indent=2)
+    if REMOTE and STORE["ready"]:
+        try:
+            _r("SET", PREFIX + "models", json.dumps(models, ensure_ascii=False))
+        except Exception as e:
+            _err(e)
+
+
+def _models_reset():
+    APP.CFG = ORIG_CFG
+    try:
+        os.remove(RUNTIME)
+    except OSError:
+        pass
+    if REMOTE and STORE["ready"]:
+        try:
+            _r("DEL", PREFIX + "models")
+        except Exception as e:
+            _err(e)
 
 
 def handle(h, method):
@@ -351,9 +488,30 @@ def patch_page(page):
 
 
 def install(app):
-    global APP, RAW_HAS_KEY
-    APP, RAW_HAS_KEY = app, app.has_key
+    global APP, RAW_HAS_KEY, ORIG_CFG
+    APP, RAW_HAS_KEY, ORIG_CFG = app, app.has_key, app.CFG
     _load()
+    if REMOTE and STORE["ready"]:
+        try:
+            raw = _r("GET", PREFIX + "models")
+            if raw:
+                with open(RUNTIME, "w", encoding="utf-8") as f:
+                    f.write(raw)
+                app.CFG = RUNTIME
+        except Exception as e:
+            _err(e)
+
+    def _on_sig(sig, frm):
+        _flush()
+        sys.exit(0)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        if hasattr(signal, sig_name):
+            try:
+                signal.signal(getattr(signal, sig_name), _on_sig)
+            except Exception:
+                pass
+
     app.has_key = lambda m: m["name"] not in DATA["disabled"] and RAW_HAS_KEY(m)
 
     orig_ac = app.ask_checked
@@ -381,7 +539,9 @@ def install(app):
     orig_run = app.run
 
     def run(job, *a, **kw):
-        STATS["asks"] += 1
+        with LOCK:
+            STATS["asks"] += 1
+        _save()
         orig_run(job, *a, **kw)
         if str(job.get("final") or "").startswith("Ошибка:"):
             log_event("error", "", job["final"])
@@ -463,10 +623,10 @@ function tabs(){const o=D.overview;
  const T=[['ov','Обзор'],['rp','Жалобы'+(o.reports_new?' ('+o.reports_new+')':'')],['ev','Ошибки'],['us','Пользователи ('+D.users.length+')'],['md','Модели']];
  $('#tabs').innerHTML=T.map(([k,v])=>`<button class="${tab==k?'on':''}" data-tab="${k}">${v}</button>`).join('')}
 function view(){tabs();({ov:vOv,rp:vRp,ev:vEv,us:vUs,md:vMd})[tab]()}
-function vOv(){const o=D.overview;
+function vOv(){const o=D.overview;const st=o.storage=='upstash'?(o.storage_ok?'<div class="note" style="color:var(--ok);border-color:var(--ok)">✔ Данные сохраняются в Upstash и переживают перезапуски сервера.</div>':'<div class="note">⚠ Хранилище Upstash недоступно ('+esc(o.storage_error)+'). Изменения пока только в памяти сервера.</div>'):'<div class="note">⚠ Постоянное хранилище не подключено: данные стираются при перезапуске сервера.</div>';
  const c=(n,l)=>`<div class="card" style="margin:0"><div class="num">${n}</div><div class="lbl">${l}</div></div>`;
- $('#v').innerHTML=`<div class="note">⚠ На бесплатном Render данные (жалобы, пользователи, правки моделей) стираются при перезапуске сервера. ${o.telegram?'Уведомления в Telegram включены.':'Чтобы жалобы приходили вам в Telegram, добавьте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в Environment.'}</div>
- <div class="grid">${c(o.reports_new,'новых жалоб')}${c(o.errors_24h,'ошибок за 24 ч')}${c(o.limits_24h,'лимитов моделей за 24 ч')}${c(o.asks,'запросов с запуска')}${c(o.users_total,'пользователей')}${c(o.models_ready+' из '+o.models_total,'моделей готово')}${c(dur(o.uptime),'работает с запуска')}</div>
+ $('#v').innerHTML=`${st}<div class="meta" style="margin-bottom:10px">${o.telegram?'Уведомления в Telegram включены.':'Telegram не подключён (необязательно).'}</div>
+ <div class="grid">${c(o.reports_new,'новых жалоб')}${c(o.errors_24h,'ошибок за 24 ч')}${c(o.limits_24h,'лимитов моделей за 24 ч')}${c(o.asks,'запросов всего')}${c(o.users_total,'пользователей')}${c(o.models_ready+' из '+o.models_total,'моделей готово')}${c(dur(o.uptime),'работает с запуска')}</div>
  <div class="card"><h3>Модели на паузе</h3>${o.cooldown.length?o.cooldown.map(x=>`<div>${esc(x.name)} <span class="meta">ещё ${Math.ceil(x.left/60)} мин</span></div>`).join(''):'<span class="meta">Все доступны.</span>'}</div>
  <div class="card"><h3>Копия данных</h3><div class="meta">Скачайте жалобы, ошибки и список пользователей (без паролей) себе на телефон.</div><div class="row"><button class="btn" data-a="export">Скачать копию (JSON)</button></div></div>`}
 function vRp(){const L=D.reports;
@@ -491,7 +651,7 @@ function vMd(){const L=D.models;
  $('#v').innerHTML=`<div class="card"><h3>Добавить модель</h3><input id="mn" placeholder="Название (как увидят в списке)">
  <select id="mp">${D.providers.map(p=>`<option>${p}</option>`).join('')}</select><input id="mi" placeholder="ID модели у провайдера">
  <select id="mk"><option value="text">Текст</option><option value="image">Картинки</option></select><button class="btn p" data-a="m_add">Добавить</button>
- <div class="meta" style="margin-top:8px">Ключ провайдера должен быть в Render → Environment. Правки живут до перезапуска; чтобы сохранить навсегда, измените models.json в GitHub.</div></div>`
+ <div class="meta" style="margin-top:8px">Ключ провайдера должен быть в Render → Environment. Правки ${D.overview.storage=='upstash'?'сохраняются в Upstash':'живут до перезапуска'}.${D.overview.models_custom?'</div><div class="row"><button class="btn" data-a="m_reset">Вернуть список из GitHub</button></div><div class="meta">':''}</div></div>`
  +L.map(m=>`<div class="card"><b>${esc(m.name)}</b> ${m.key?'<span class="badge ok">ключ есть</span>':'<span class="badge er">нет ключа</span>'} ${m.disabled?'<span class="badge wn">выключена</span>':''}
  <div class="meta">${esc(m.provider)} · ${esc(m.id)} · ${m.kind=='image'?'картинки':'текст'}</div>
  <div class="row"><button class="btn" data-a="m_tog" data-n="${esc(m.name)}" data-d="${m.disabled?0:1}">${m.disabled?'Включить':'Выключить'}</button><button class="btn d" data-a="m_del" data-n="${esc(m.name)}">Удалить</button></div></div>`).join('')}
@@ -513,6 +673,7 @@ document.addEventListener('click',async e=>{
  if(a=='m_add')return act({action:'model_add',name:v('#mn'),provider:v('#mp'),id:v('#mi'),kind:v('#mk')});
  if(a=='m_tog')return act({action:'model_toggle',name:t.dataset.n,disabled:t.dataset.d=='1'});
  if(a=='m_del'){if(confirm('Удалить модель из списка?'))act({action:'model_delete',name:t.dataset.n});return}
+ if(a=='m_reset'){if(confirm('Вернуть список моделей из файла models.json?'))act({action:'models_reset'});return}
 });
 $('#lf').onsubmit=async e=>{e.preventDefault();pw=$('#lp').value;$('#le').textContent='';
  try{await load();sessionStorage.apw=pw}catch(x){$('#le').textContent=x.message}};
