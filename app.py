@@ -118,14 +118,12 @@ def P(name, mid):
 
 
 FREE = [
-    F("Llama 3.3 70B · Groq", "groq", "llama-3.3-70b-versatile"),
-    F("Gemini Flash (бесплатно)", "gemini", "gemini-2.5-flash"),
+    F("Gemini 3.5 Flash-Lite", "gemini", "gemini-3.5-flash-lite"),
     F("GPT-OSS 120B · Groq", "groq", "openai/gpt-oss-120b"),
-    F("Nemotron 3 Ultra · OpenRouter", "openrouter", "nvidia/nemotron-3-ultra:free"),
-    F("Gemini 2.5 Flash-Lite", "gemini", "gemini-2.5-flash-lite"),
     F("GPT-OSS 20B · Groq", "groq", "openai/gpt-oss-20b"),
-    F("Muse Ember 1.1 · OpenRouter", "openrouter", "meta/muse-ember-1.1:free"),
     F("Qwen3.8 27B · Groq", "groq", "qwen/qwen3.8-27b"),
+    F("Nemotron 3 Ultra · OpenRouter", "openrouter", "nvidia/nemotron-3-ultra:free"),
+    F("Muse Ember 1.1 · OpenRouter", "openrouter", "meta/muse-ember-1.1:free"),
     F("Gemma 4 26B A4B · OpenRouter", "openrouter", "google/gemma-4-26b-a4b-it:free"),
     F("Muse Spark Open · Groq", "groq", "meta-models/muse-spark-open"),
     F("Nemotron 3.5 Super · OpenRouter", "openrouter", "nvidia/nemotron-3.5-super-vl:free"),
@@ -186,7 +184,7 @@ def post(url, headers, body):
         return json.load(r)
 
 
-def ask(m, system, prompt, lang="ru", max_tokens=1100):
+def ask(m, system, prompt, lang="ru", max_tokens=1000):
     sys_full = with_now(system, lang)
     p, key = m["provider"], os.environ.get(KEYS.get(m["provider"], ""), "")
     if p == "anthropic":
@@ -233,13 +231,16 @@ def is_dead(m):
 
 class Soft(Exception):
     """Лимит закончился или сервис временно недоступен: можно тихо подменить модель."""
+    def __init__(self, msg, cooldown=None):
+        super().__init__(msg)
+        self.cooldown = cooldown
 
 
 def is_cancelled(job):
     return bool(job and job.get("cancel"))
 
 
-def classify_local(task: str) -> str:
+def classify_local(task: str, has_attachments: bool = False) -> str:
     s = (task or "").strip()
     low = s.lower()
     if any(w in low for w in (
@@ -252,19 +253,21 @@ def classify_local(task: str) -> str:
         "сравни", "разбери", "почему ", "как сделать", "пошагов", "план ", "проанализируй",
         "оптимизируй", "исправь ошибку", "write code", "explain ", "compare ", "plan "
     )
-    if len(s) > 130 or "\n" in s or any(w in low for w in complex_markers):
+    if has_attachments or len(s) > 130 or "\n" in s or any(w in low for w in complex_markers):
         return "council"
     return "fast"
 
 
-def ask_checked(m, system, prompt, lang="ru", max_tokens=1100):
+def ask_checked(m, system, prompt, lang="ru", max_tokens=1000):
     try:
         if m.get("kind") == "image":
             return gen_image(m, prompt)
         return ask(m, system, prompt, lang, max_tokens=max_tokens)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")[:300].lower()
-        if e.code in (402, 403, 404, 429, 500, 502, 503, 504, 529) or "1010" in body or (
+        if e.code == 404 or "model_not_found" in body or "no longer available" in body:
+            raise Soft(body or f"http {e.code}", cooldown=3600)
+        if e.code in (402, 403, 429, 500, 502, 503, 504, 529) or "1010" in body or (
                 e.code in (400, 403) and any(w in body for w in QUOTA_WORDS)):
             raise Soft(body or f"http {e.code}")
         raise Exception("HTTP %d: %s" % (e.code, body[:120]))
@@ -273,26 +276,25 @@ def ask_checked(m, system, prompt, lang="ru", max_tokens=1100):
 
 
 def fallbacks(m):
-    allm = [x for x in load() if has_key(x) and x["name"] != m["name"]
+    allm = [x for x in load() if has_key(x) and not is_dead(x) and x["name"] != m["name"]
             and x.get("kind", "text") == m.get("kind", "text")]
     pref = m.get("fallback", [])
     return sorted(
         allm,
         key=lambda x: (
-            1 if is_dead(x) else 0,
             0 if x["name"] in pref else 1,
             pref.index(x["name"]) if x["name"] in pref else 0,
             0 if x.get("provider") != m.get("provider") else 1,
         ),
-    )
+    )[:2]
 
 
-def safe(m, system, prompt, lang="ru", job=None, max_tokens=1100):
-    candidates = [m] + fallbacks(m)
-    for idx, c in enumerate(candidates):
+def safe(m, system, prompt, lang="ru", job=None, max_tokens=1000, allow_fallback=True):
+    candidates = ([m] + fallbacks(m)) if allow_fallback else [m]
+    for c in candidates:
         if is_cancelled(job):
             return "(отменено)", None
-        if idx > 0 and is_dead(c):
+        if c is not m and is_dead(c):
             continue
         try:
             out = ask_checked(c, system, prompt, lang, max_tokens=max_tokens).strip()
@@ -303,18 +305,37 @@ def safe(m, system, prompt, lang="ru", job=None, max_tokens=1100):
             return out, c["name"] if c is not m else None
         except Soft as why:
             print("[недоступна] %s: %s" % (c["name"], str(why)[:120]), flush=True)
-            DEAD[c["name"]] = time.time()
+            cd = why.cooldown or DEAD_FOR
+            DEAD[c["name"]] = time.time() + max(0, cd - DEAD_FOR)
         except Exception as e:
-            if c is m:
+            if not allow_fallback or c is m:
                 return "[ошибка: %s]" % str(e)[:200], None
             DEAD[c["name"]] = time.time()
     return "Сейчас лимиты провайдеров временно исчерпаны — подожди 1–2 минуты и повтори запрос.", None
 
 
-def mkbase(history, task, lang="ru"):
-    recent = history[-3:]
-    ctx = "\n".join("%s: %s" % (h["role"], (h["text"] or "")[:320]) for h in recent)
-    return f"{now_context(lang)}\nКонтекст:\n%s\n\nЗадача: %s" % (ctx or "(нет)", task)
+def format_attachments(attachments):
+    if not attachments:
+        return ""
+    blocks = []
+    for att in attachments[:6]:
+        name = (att.get("name") or "вложение")[:120]
+        kind = att.get("kind") or "file"
+        size = int(att.get("size") or 0)
+        text_part = (att.get("text") or "").strip()
+        if text_part:
+            blocks.append(f"[Файл: {name} ({kind}, {size} Б)]\n{text_part[:2000]}")
+        else:
+            blocks.append(f"[Вложение: {name} ({kind}, {size} Б)]")
+    return "\n\n".join(blocks)
+
+
+def mkbase(history, task, lang="ru", attachments=None):
+    recent = history[-2:]
+    ctx = "\n".join("%s: %s" % (h["role"], (h["text"] or "")[:280]) for h in recent)
+    att_txt = format_attachments(attachments)
+    att_sec = f"\n\nПрикреплённые материалы:\n{att_txt}" if att_txt else ""
+    return f"{now_context(lang)}\nКонтекст:\n%s\n\nЗадача: %s%s" % (ctx or "(нет)", task, att_sec)
 
 
 def make_images(job, task, names, lang="ru"):
@@ -337,7 +358,8 @@ def make_images(job, task, names, lang="ru"):
             task,
             lang,
             job,
-            max_tokens=160,
+            max_tokens=140,
+            allow_fallback=False,
         )[0]
         if t and not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты") and t != "(отменено)":
             prompt = t
@@ -345,9 +367,9 @@ def make_images(job, task, names, lang="ru"):
         job["final"] = "Запрос отменён."
         job["done"] = True
         return
-    selected = models[:2]
-    with ThreadPoolExecutor(min(2, len(selected) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job)[0]), selected))
+    selected = models[:1]
+    with ThreadPoolExecutor(1) as ex:
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job, allow_fallback=False)[0]), selected))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -359,16 +381,16 @@ def make_images(job, task, names, lang="ru"):
 
 
 EDITOR_PREF = [
-    "Gemini 2.5 Flash-Lite",
-    "Gemini Flash (бесплатно)",
-    "Llama 3.3 70B · Groq",
+    "Gemini 3.5 Flash-Lite",
     "GPT-OSS 20B · Groq",
+    "GPT-OSS 120B · Groq",
+    "Qwen3.8 27B · Groq",
 ]
 FAST_PREF = [
-    "Gemini 2.5 Flash-Lite",
-    "Llama 3.3 70B · Groq",
+    "Gemini 3.5 Flash-Lite",
     "GPT-OSS 20B · Groq",
-    "Gemini Flash (бесплатно)",
+    "Qwen3.8 27B · Groq",
+    "GPT-OSS 120B · Groq",
 ]
 COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "2"))
 
@@ -379,8 +401,9 @@ def pick_live(models, prefs):
     return next((m for p in prefs for m in pool if m["name"] == p), None) or (pool[0] if pool else None)
 
 
-def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru"):
+def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None):
     code = norm_lang(lang)
+    atts = attachments or []
     try:
         if is_cancelled(job):
             job["final"] = "Запрос отменён."
@@ -391,39 +414,41 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         imgs = [m["name"] for m in allm if has_key(m) and m.get("kind") == "image"]
         fm = next((m for m in keyed if m["name"] == fast and not is_dead(m)), None) or pick_live(keyed, FAST_PREF)
         if mode == "auto":
-            mode = classify_local(task)
+            mode = classify_local(task, bool(atts))
         if mode == "image":
-            return make_images(job, task, names or imgs[:2], code)
+            return make_images(job, task, names or imgs[:1], code)
         if not keyed:
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
             job["done"] = True
             return
         if mode == "fast" and fm:
-            ans = safe(fm, "Отвечай точно, кратко и по делу.", mkbase(history, task, code), code, job, max_tokens=500)[0]
+            ans = safe(fm, "Отвечай точно, кратко и по делу.", mkbase(history, task, code, atts), code, job, max_tokens=500)[0]
             job["final"] = "Запрос отменён." if is_cancelled(job) else ans
             job["done"] = True
             return
         live_keyed = [m for m in keyed if not is_dead(m)] or keyed
         part = names or [m["name"] for m in live_keyed[:COUNCIL_MAX]]
         ed_model = next((m for m in keyed if m["name"] == editor), None) or pick_live(keyed, EDITOR_PREF)
-        council(job, task, history, part, ed_model["name"] if ed_model else None, 1, code)
+        council(job, task, history, part, ed_model["name"] if ed_model else None, 1, code, atts)
     except Exception as e:
         job["final"] = "Ошибка: %s" % str(e)[:200]
         job["done"] = True
 
 
-def council(job, task, history, names, editor, rounds, lang="ru"):
+def council(job, task, history, names, editor, rounds, lang="ru", attachments=None):
     code = norm_lang(lang)
     lang_name = LANG_CONFIG[code]["lang_name"]
     ev = job["events"]
-    models = [m for m in load() if m["name"] in names and has_key(m)][:COUNCIL_MAX]
+    models = [m for m in load() if m["name"] in names and has_key(m) and not is_dead(m)][:COUNCIL_MAX]
+    if not models:
+        models = [m for m in load() if m["name"] in names and has_key(m)][:COUNCIL_MAX]
     job["names"] = [m["name"] for m in models]
-    base = mkbase(history, task, code)
+    base = mkbase(history, task, code, attachments)
     sys1 = f"Ты участник совета ИИ. Дай точный и полезный ответ на {lang_name} языке. Кратко и без воды."
     answers = {}
     ev.append({"who": "Комната", "text": "Совет: участники готовят ответы"})
     with ThreadPoolExecutor(min(2, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850)), models))
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850, allow_fallback=False)), models))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -436,26 +461,23 @@ def council(job, task, history, names, editor, rounds, lang="ru"):
         job["final"] = "Запрос отменён."
         job["done"] = True
         return
-    ed = next((m for m in models if m["name"] == editor and not is_dead(m)), None)
-    if not ed:
-        all_live = [m for m in load() if has_key(m) and m.get("kind", "text") == "text" and not is_dead(m)]
-        ed = next((m for m in all_live if m["name"] == editor), None) or (all_live[0] if all_live else (models[0] if models else None))
+    all_live = [m for m in load() if has_key(m) and m.get("kind", "text") == "text" and not is_dead(m)]
+    ed = next((m for m in all_live if m["name"] == editor), None) or pick_live(all_live, EDITOR_PREF)
     if not answers:
         job["final"] = "Сейчас лимиты моделей временно исчерпаны. Подожди 1–2 минуты и повтори вопрос."
-    elif len(answers) == 1:
-        job["final"] = next(iter(answers.values()))
-    elif not ed:
+    elif len(answers) == 1 or not ed:
         job["final"] = next(iter(answers.values()))
     else:
         ev.append({"who": "Комната", "text": "Редактор (%s) собирает итог" % ed["name"]})
-        board = "\n\n".join("### %s\n%s" % (k, v[:900]) for k, v in answers.items())
+        board = "\n\n".join("### %s\n%s" % (k, v[:950]) for k, v in answers.items())
         job["final"] = safe(
             ed,
-            f"Ты главный редактор. Объедини ответы в один чёткий и точный итог на {lang_name} языке, без упоминания совета и моделей.",
+            f"Ты главный редактор. Объедини ответы в один чёткий, полный и точный итог на {lang_name} языке, без упоминания совета и моделей.",
             base + "\n\nОтветы:\n" + board,
             code,
             job,
-            max_tokens=1100,
+            max_tokens=1500,
+            allow_fallback=False,
         )[0]
     job["done"] = True
 
@@ -512,7 +534,8 @@ class H(BaseHTTPRequestHandler):
                 JOBS[jid] = job = {"events": [], "done": False, "cancel": False}
             threading.Thread(target=run, args=(job, d["task"], d.get("history", []), d.get("models", []),
                                                d.get("editor"), int(d.get("rounds") or os.environ.get("ROUNDS", "1")),
-                                               d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru")), daemon=True).start()
+                                               d.get("mode", "auto"), d.get("fast"), d.get("lang", "ru"),
+                                               d.get("attachments", [])), daemon=True).start()
             return self.send({"id": jid})
         if self.path == "/api/cancel":
             jid = d.get("id", "")
@@ -575,6 +598,7 @@ PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 html,body{height:100%;margin:0}
 body{display:flex;height:100dvh;background:var(--bg);color:var(--tx);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
 button{font:inherit;color:inherit;cursor:pointer}
+.ico{width:20px;height:20px;display:block;flex-shrink:0}
 .drawer{width:300px;flex-shrink:0;background:var(--pn);border-right:1px solid var(--ln);display:flex;flex-direction:column;padding:16px;gap:14px;overflow-y:auto;padding-top:max(16px,env(safe-area-inset-top));padding-bottom:max(16px,env(safe-area-inset-bottom))}
 .drawer-top{display:flex;flex-direction:column;gap:14px;flex:1;min-height:0}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px}
@@ -585,7 +609,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .hitem.on{border-color:var(--ac);background:var(--as)}
 .drawer-foot{border-top:1px solid var(--ln);padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;position:relative}
 .foot-label{font-size:13px;color:var(--mu)}
-#gear{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:var(--bg);color:var(--tx);font-size:19px;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+#gear{width:42px;height:42px;border-radius:50%;border:1px solid var(--ln);background:transparent;color:var(--tx);flex-shrink:0;display:flex;align-items:center;justify-content:center}
 .lang-pop{position:fixed;left:16px;bottom:72px;background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:8px;box-shadow:0 10px 28px rgba(0,0,0,.22);z-index:50;display:none;flex-direction:column;gap:4px;min-width:230px}
 .lang-pop.open{display:flex}
 .lang-pop button{border:0;background:none;text-align:left;padding:9px 12px;border-radius:10px;font-size:14px}
@@ -593,12 +617,15 @@ button{font:inherit;color:inherit;cursor:pointer}
 .lang-pop button.on{background:var(--ac);color:#fff}
 .dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
 .btn{padding:11px;border:1px solid var(--ln);border-radius:12px;background:none}
-main{flex:1;display:flex;flex-direction:column;min-width:0}
+main{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
 header{display:none;align-items:center;gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--pn);border-bottom:1px solid var(--ln)}
-header b{flex:1}header button{background:none;border:0;font-size:22px;padding:4px 10px}
+header b{flex:1}header button{background:none;border:0;padding:4px 8px;display:flex;align-items:center;justify-content:center}
 #log{flex:1;overflow-y:auto;padding:20px 14px;-webkit-overflow-scrolling:touch}
 .col{max-width:780px;margin:0 auto}
 .u{background:var(--ac);color:#fff;padding:10px 14px;border-radius:18px 18px 4px 18px;margin:18px 0 12px auto;width:fit-content;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere}
+.u-atts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.u-chip{display:inline-flex;align-items:center;gap:6px;background:rgba(255,255,255,.16);padding:4px 9px;border-radius:10px;font-size:12px}
+.u-chip img{width:22px;height:22px;object-fit:cover;border-radius:5px}
 .a{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 6px;animation:fadeIn .22s ease-out}
 @keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .a.typing::after{content:"";display:inline-block;width:7px;height:1.05em;margin-left:3px;vertical-align:-2px;background:var(--ac);border-radius:2px;animation:blink .85s steps(1) infinite}
@@ -621,12 +648,26 @@ header b{flex:1}header button{background:none;border:0;font-size:22px;padding:4p
 .ev.st{color:var(--mu);font-style:italic;background:var(--bg)}
 .empty{text-align:center;margin-top:12vh}.empty h2{margin:0 0 6px}.empty p{color:var(--mu);margin:0 0 20px}
 .ex{display:block;width:100%;max-width:420px;margin:8px auto;padding:12px;border:1px solid var(--ln);background:var(--pn);border-radius:12px;text-align:left}
-form{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg)}
-.cw{max-width:780px;width:100%;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
+.composer-wrap{padding:8px 12px;padding-bottom:max(10px,env(safe-area-inset-bottom));background:var(--bg);position:relative}
+.cw{max-width:780px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:8px;position:relative}
+.att-bar{display:none;flex-wrap:wrap;gap:8px;padding:6px 4px 2px}
+.att-bar.open{display:flex}
+.att-item{display:inline-flex;align-items:center;gap:8px;background:var(--pn);border:1px solid var(--ln);border-radius:12px;padding:6px 10px;font-size:13px;max-width:240px}
+.att-item img{width:34px;height:34px;border-radius:8px;object-fit:cover;flex-shrink:0}
+.att-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.att-rm{border:0;background:transparent;color:var(--mu);padding:0 2px;display:flex;align-items:center;justify-content:center}
+.att-rm:hover{color:var(--er)}
+.input-row{display:flex;gap:8px;align-items:flex-end}
+#plusBtn{width:46px;height:46px;border-radius:50%;border:1px solid var(--ln);background:transparent;color:var(--tx);flex-shrink:0;display:flex;align-items:center;justify-content:center}
+#plusBtn:hover,#gear:hover{background:var(--as);border-color:var(--ac)}
+.attach-menu{position:absolute;left:0;bottom:56px;background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:6px;box-shadow:0 10px 28px rgba(0,0,0,.22);z-index:40;display:none;flex-direction:column;gap:2px;min-width:210px}
+.attach-menu.open{display:flex}
+.attach-menu button{border:0;background:transparent;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;text-align:left;font-size:14px}
+.attach-menu button:hover{background:var(--as)}
 textarea{flex:1;resize:none;max-height:40vh;padding:12px 14px;border:1px solid var(--ln);border-radius:20px;background:var(--pn);color:var(--tx);font:inherit;font-size:16px;outline:none}
 textarea:focus{border-color:var(--ac)}
-#b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;font-size:20px;flex-shrink:0}
-#b.cancel{background:var(--er);font-size:15px}
+#b{width:46px;height:46px;border-radius:50%;border:0;background:var(--ac);color:#fff;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+#b.cancel{background:var(--er)}
 #b:disabled{opacity:.4}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:10px 0}.grid figure{margin:0}.grid img{width:100%;border-radius:10px;display:block;background:var(--ln);min-height:90px}.grid figcaption{font-size:12px;color:var(--mu)}.scrim{display:none}
 @media(max-width:820px){
@@ -649,22 +690,57 @@ textarea:focus{border-color:var(--ac)}
  </div>
  <div class="drawer-foot">
   <span class="foot-label" id="footLabel">Язык и время</span>
-  <button type="button" id="gear" onclick="toggleLang(event)" aria-label="Язык и время">⚙</button>
+  <button type="button" id="gear" onclick="toggleLang(event)" aria-label="Язык и время">
+   <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+  </button>
  </div>
 </aside>
 <main>
- <header><button onclick="document.body.classList.add('open')" aria-label="Меню">☰</button><b>Syntrating</b><button onclick="startFreshChat()" aria-label="Новый чат">＋</button></header>
+ <header>
+  <button onclick="document.body.classList.add('open')" aria-label="Меню">
+   <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+  </button>
+  <b>Syntrating</b>
+  <button onclick="startFreshChat()" aria-label="Новый чат">
+   <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+  </button>
+ </header>
  <div id="log"><div class="col" id="col"></div></div>
  <div id="langPop" class="lang-pop">
   <button data-lang="ru" onclick="setLang('ru')">Русский (Москва · МСК)</button>
   <button data-lang="hy" onclick="setLang('hy')">Հայերեն (Армения · +1 от МСК)</button>
   <button data-lang="en" onclick="setLang('en')">English (UTC+0)</button>
  </div>
- <form id="f"><div class="cw"><textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea><button type="submit" id="b" aria-label="Отправить">↑</button></div></form>
+ <div class="composer-wrap">
+  <div class="cw">
+   <div id="attachMenu" class="attach-menu">
+    <button type="button" onclick="pickAttach('image')">
+     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+     <span id="addPhotoLbl">Добавить фото</span>
+    </button>
+    <button type="button" onclick="pickAttach('file')">
+     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+     <span id="addFileLbl">Добавить файл</span>
+    </button>
+   </div>
+   <input type="file" id="filePhoto" accept="image/*" multiple style="display:none">
+   <input type="file" id="fileAny" multiple style="display:none">
+   <div id="attBar" class="att-bar"></div>
+   <form id="f" class="input-row">
+    <button type="button" id="plusBtn" onclick="toggleAttachMenu(event)" aria-label="Добавить вложение">
+     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+    <textarea id="t" rows="1" placeholder="Опишите задачу…"></textarea>
+    <button type="submit" id="b" aria-label="Отправить">
+     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+    </button>
+   </form>
+  </div>
+ </div>
 </main>
 <script>
 const $=s=>document.querySelector(s);
-const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc=s=>String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function md(s){s=esc(s);const k=[],bt=String.fromCharCode(96);
  const fenceRe=new RegExp(bt+bt+bt+'[\\w-]*\\n?([\\s\\S]*?)'+bt+bt+bt,'g');
  const codeRe=new RegExp(bt+'([^'+bt+'\\n]+)'+bt,'g');
@@ -677,17 +753,24 @@ const I18N={
  ru:{title:'Задайте задачу',sub:'Новый чат открыт. Прошлые чаты сохранены в меню.',ph:'Опишите задачу…',
   newChat:'+ Новый чат',histSec:'Сохранённые чаты',noChats:'Пока нет сохранённых чатов',
   footLabel:'Язык и время',copy:'Копировать',copied:'Скопировано',
+  addPhoto:'Добавить фото',addFile:'Добавить файл',
   ex:['Придумай план запуска мобильного приложения за 30 дней','Когда родился Криштиану Роналду?','Нарисуй кота-астронавта в стиле 3D-рендера']},
  hy:{title:'Տվեք առաջադրանք',sub:'Նոր զրույցը բաց է։ Նախորդ զրույցները պահված են մենյուում։',ph:'Նկարագրեք առաջադրանքը…',
   newChat:'+ Նոր զրույց',histSec:'Պահպանված զրույցներ',noChats:'Պահպանված զրույցներ չկան',
   footLabel:'Լեզու և ժամ',copy:'Պատճենել',copied:'Պատճենված է',
+  addPhoto:'Ավելացնել նկար',addFile:'Ավելացնել ֆայլ',
   ex:['Կազմիր բջջային հավելվածի թողարկման 30-օրյա պլան','Ե՞րբ է ծնվել Կրիշտիանու Ռոնալդուն','Նկարիր 3D ռենդեր ոճով տիեզերագնաց կատու']},
  en:{title:'Enter a task',sub:'A new chat is ready. Past chats are saved in the menu.',ph:'Describe your task…',
   newChat:'+ New chat',histSec:'Saved chats',noChats:'No saved chats yet',
   footLabel:'Language & time',copy:'Copy',copied:'Copied',
+  addPhoto:'Add photo',addFile:'Add file',
   ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in 3D render style']}
 };
-let models=[],sessions=[],activeId=null,busy=false,activeJobId=null,pollTimer=null,typeTimer=null,pass=localStorage.pass||'';
+const SEND_ICO='<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
+const STOP_ICO='<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+const FILE_ICO='<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+const RM_ICO='<svg class="ico" style="width:16px;height:16px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+let models=[],sessions=[],activeId=null,busy=false,activeJobId=null,pollTimer=null,typeTimer=null,pendingAtts=[],pass=localStorage.pass||'';
 let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1,"lang":"ru"}');
 if(!cfg.lang)cfg.lang='ru';
 function loadSessions(){
@@ -715,6 +798,63 @@ function ensureActiveSession(firstUserText){
  }
  return cur;
 }
+function toggleAttachMenu(e){e.stopPropagation();$('#langPop').classList.remove('open');$('#attachMenu').classList.toggle('open')}
+function pickAttach(type){
+ $('#attachMenu').classList.remove('open');
+ if(type==='image')$('#filePhoto').click();
+ else $('#fileAny').click();
+}
+function readFileAsDataUrl(file){
+ return new Promise((resolve,reject)=>{
+  const r=new FileReader();
+  r.onload=()=>resolve(String(r.result||''));
+  r.onerror=reject;
+  r.readAsDataURL(file);
+ });
+}
+function readFileAsText(file){
+ return new Promise(resolve=>{
+  const r=new FileReader();
+  r.onload=()=>resolve(String(r.result||''));
+  r.onerror=()=>resolve('');
+  r.readAsText(file.slice(0,12000));
+ });
+}
+async function handleFiles(fileList,forceImage){
+ const files=Array.from(fileList||[]);
+ for(const f of files){
+  if(pendingAtts.length>=6)break;
+  const isImg=forceImage||(f.type&&f.type.startsWith('image/'))||/\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name);
+  let thumb='',textContent='';
+  if(isImg){
+   try{thumb=await readFileAsDataUrl(f)}catch(e){}
+  }else{
+   textContent=await readFileAsText(f);
+  }
+  pendingAtts.push({
+   id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),
+   name:f.name,
+   kind:isImg?'image':'file',
+   size:f.size||0,
+   thumb:thumb,
+   text:textContent
+  });
+ }
+ renderAttachments();
+}
+$('#filePhoto').onchange=e=>{handleFiles(e.target.files,true);e.target.value=''};
+$('#fileAny').onchange=e=>{handleFiles(e.target.files,false);e.target.value=''};
+function renderAttachments(){
+ const bar=$('#attBar');
+ if(!pendingAtts.length){bar.classList.remove('open');bar.innerHTML='';return}
+ bar.classList.add('open');
+ bar.innerHTML=pendingAtts.map(a=>`<div class="att-item">
+  ${a.thumb?`<img src="${a.thumb}" alt="${esc(a.name)}">`:FILE_ICO}
+  <span class="att-name" title="${esc(a.name)}">${esc(a.name)}</span>
+  <button type="button" class="att-rm" onclick="removeAtt('${a.id}')" aria-label="Удалить">${RM_ICO}</button>
+ </div>`).join('');
+}
+function removeAtt(id){pendingAtts=pendingAtts.filter(x=>x.id!==id);renderAttachments()}
 function stopTypeAnim(finishAll){
  if(typeTimer){clearInterval(typeTimer);typeTimer=null}
  if(finishAll){
@@ -740,10 +880,11 @@ function animateMessageText(msg){
 }
 function setBusy(v){
  busy=v;
- $('#b').textContent=v?'■':'↑';
+ $('#b').innerHTML=v?STOP_ICO:SEND_ICO;
  $('#b').classList.toggle('cancel',v);
  $('#b').setAttribute('aria-label',v?'Отменить':'Отправить');
  $('#b').disabled=false;
+ $('#plusBtn').disabled=v;
 }
 async function cancelRequest(){
  if(!busy)return;
@@ -767,12 +908,16 @@ function applyLangUI(){
  const d=tr();
  document.documentElement.lang=cfg.lang;
  $('#t').placeholder=d.ph;$('#newBtn').textContent=d.newChat;$('#histSec').textContent=d.histSec;$('#footLabel').textContent=d.footLabel;
+ $('#addPhotoLbl').textContent=d.addPhoto;$('#addFileLbl').textContent=d.addFile;
  document.querySelectorAll('#langPop button').forEach(b=>b.classList.toggle('on',b.dataset.lang===cfg.lang));
  renderHistory();render();
 }
-function toggleLang(e){e.stopPropagation();$('#langPop').classList.toggle('open')}
+function toggleLang(e){e.stopPropagation();$('#attachMenu').classList.remove('open');$('#langPop').classList.toggle('open')}
 function setLang(code){cfg.lang=code;saveCfg();$('#langPop').classList.remove('open');applyLangUI()}
-document.addEventListener('click',e=>{if(!e.target.closest('#langPop')&&!e.target.closest('#gear'))$('#langPop').classList.remove('open')});
+document.addEventListener('click',e=>{
+ if(!e.target.closest('#langPop')&&!e.target.closest('#gear'))$('#langPop').classList.remove('open');
+ if(!e.target.closest('#attachMenu')&&!e.target.closest('#plusBtn'))$('#attachMenu').classList.remove('open');
+});
 async function api(p,body,retry=1){
  const r=await fetch(p,{method:body?'POST':'GET',headers:{'X-Pass':pass},body:body?JSON.stringify(body):undefined});
  if(r.status===401&&retry){const x=prompt('Пароль доступа (он напечатан в консоли сервера)');if(x===null)throw 0;pass=x;localStorage.pass=x;return api(p,body,0)}
@@ -805,7 +950,12 @@ function render(keep){
  if(!chat.length)h=`<div class="empty"><h2>${d.title}</h2><p>${d.sub}</p>
  ${d.ex.map(x=>`<button class="ex" data-ex="${x}">${x}</button>`).join('')}</div>`;
  chat.forEach((m,i)=>{
-  if(m.role=='user'){h+=`<div class="u">${esc(m.text)}</div>`;return}
+  if(m.role=='user'){
+   const atts=m.attachments||[];
+   const attHtml=atts.length?`<div class="u-atts">${atts.map(a=>`<span class="u-chip">${a.thumb?`<img src="${a.thumb}" alt="">`:FILE_ICO}<span>${esc(a.name)}</span></span>`).join('')}</div>`:'';
+   h+=`<div class="u">${esc(m.text)}${attHtml}</div>`;
+   return;
+  }
   const ev=m.room||[],who=[...new Set(ev.filter(e=>e.who!='Комната').map(e=>e.who))],names=m.names||[];
   const bad=n=>ev.some(e=>e.who==n&&e.text.startsWith('[ошибка'));
   const st=[...ev].reverse().find(e=>e.who=='Комната');
@@ -839,25 +989,31 @@ const nk=q=>q.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const memo=()=>{try{return JSON.parse(localStorage.memo||'{}')}catch(x){return{}}};
 function remember(q,a){const m=memo();m[nk(q)]=a;const k=Object.keys(m);if(k.length>60)delete m[k[0]];try{localStorage.memo=JSON.stringify(m)}catch(x){}}
 const NOTE='\n\n(ответ из памяти, без интернета)';
-function offline(task){
+function offline(task,atts){
  T.value='';T.style.height='auto';
- const cur=ensureActiveSession(task),chat=cur.messages;
+ pendingAtts=[];renderAttachments();
+ const cur=ensureActiveSession(task||(atts[0]&&atts[0].name)||'Вложение'),chat=cur.messages;
  const a=memo()[nk(task)];
  const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';
- chat.push({role:'user',text:task},{role:'assistant',room:[],names:[],done:true,text:txt,shown:0});
+ chat.push({role:'user',text:task,attachments:atts},{role:'assistant',room:[],names:[],done:true,text:txt,shown:0});
  saveSessions();renderHistory();render(1);animateMessageText(chat[chat.length-1]);
 }
 $('#f').onsubmit=async e=>{e.preventDefault();
  if(busy){cancelRequest();return}
- const task=T.value.trim();if(!task)return;
- if(!navigator.onLine){offline(task);return}
+ const task=T.value.trim();
+ const atts=pendingAtts.slice();
+ if(!task&&!atts.length)return;
+ const effectiveTask=task||(atts.length?`Разбери прикреплённые материалы: ${atts.map(x=>x.name).join(', ')}`:'');
+ if(!navigator.onLine){offline(effectiveTask,atts);return}
  stopTypeAnim(true);
  setBusy(true);T.value='';T.style.height='auto';
- const cur=ensureActiveSession(task),chat=cur.messages;
+ pendingAtts=[];renderAttachments();
+ const cur=ensureActiveSession(effectiveTask),chat=cur.messages;
  const hist=chat.filter(m=>m.role=='user'||m.done).map(m=>({role:m.role,text:m.text||''})).filter(m=>m.text);
- chat.push({role:'user',text:task});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',shown:0,mode:'auto'};chat.push(m);
+ chat.push({role:'user',text:task,attachments:atts});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',shown:0,mode:'auto'};chat.push(m);
  saveSessions();renderHistory();render(1);
- try{const {id}=await api('/api/ask',{task,history:hist,mode:'auto',lang:cfg.lang});
+ const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));
+ try{const {id}=await api('/api/ask',{task:effectiveTask,history:hist,mode:'auto',lang:cfg.lang,attachments:apiAtts});
   activeJobId=id;let n=0;
   while(busy&&activeJobId===id){
    await new Promise(r=>{pollTimer=setTimeout(r,700)});
@@ -867,14 +1023,14 @@ $('#f').onsubmit=async e=>{e.preventDefault();
    m.room.push(...d.events);n+=d.events.length;if(d.names&&d.names.length)m.names=d.names;
    if(d.done){
     m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;m.shown=0;
-    if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|\[ошибка)/.test(m.text))remember(task,m.text);
+    if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|\[ошибка)/.test(m.text))remember(effectiveTask,m.text);
     render();
     if(m.text)animateMessageText(m);
     break;
    }
    render();
   }
- }catch(x){if(busy){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true;m.shown=0;render();if(m.text)animateMessageText(m)}}
+ }catch(x){if(busy){const a=memo()[nk(effectiveTask)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true;m.shown=0;render();if(m.text)animateMessageText(m)}}
  if(pollTimer){clearTimeout(pollTimer);pollTimer=null}
  activeJobId=null;
  saveSessions();setBusy(false);renderHistory();render(1)};
