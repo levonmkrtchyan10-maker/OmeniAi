@@ -30,7 +30,10 @@ CODE_RE = re.compile(
     re.I)
 COMPLEX = ("напиши код", "код ", "python", "javascript", "html", "sql", "архитектур", "сравни", "разбери",
            "почему ", "как сделать", "пошагов", "план ", "проанализируй", "оптимизируй", "исправь ошибку",
-           "write code", "explain ", "compare ", "plan ")
+           "симулятор", "игру", "игра ", "мини-игр", "проект", "write code", "explain ", "compare ", "plan ")
+TEAMWORK_RE = re.compile(
+    r"\b(?:симулятор|игру|игра|мини-игр\w*|архитектур\w*|проект\w*|спроецируй\w*|разработ\w*|сравни\w*|проанализируй\w*|оптимизируй\w*)\b",
+    re.I)
 
 
 def classify_local(task, has_attachments=False):
@@ -38,7 +41,7 @@ def classify_local(task, has_attachments=False):
     low = s.lower()
     if IMG_RE.search(low):
         return "image"
-    if has_attachments or len(s) > 130 or "\n" in s or any(w in low for w in COMPLEX):
+    if has_attachments or len(s) > 120 or "\n" in s or any(w in low for w in COMPLEX):
         return "council"
     return "fast"
 
@@ -49,9 +52,14 @@ def classify_profile(task, has_attachments=False):
         return "image"
     if CODE_RE.search(s):
         return "code"
-    if has_attachments or len(s) > 130 or "\n" in s or any(w in s.lower() for w in COMPLEX):
+    if has_attachments or len(s) > 120 or "\n" in s or any(w in s.lower() for w in COMPLEX):
         return "council"
     return "fast"
+
+
+def is_team_task(task, has_attachments=False):
+    s = (task or "").strip()
+    return bool(has_attachments or len(s) > 140 or "\n" in s or TEAMWORK_RE.search(s))
 
 
 # ---------- мат-фильтр по целым словам ----------
@@ -67,7 +75,7 @@ def has_profanity(text):
     return any(BAD_WORD.match(w) for w in words)
 
 
-# ---------- стиль ответов ----------
+# ---------- стиль ответов и правила выдачи файлов ----------
 STYLE = ("Правила стиля: всегда обращайся к собеседнику на «вы» (на английском you), никогда на «ты». "
          "Имя собеседника используй редко: не чаще одного раза за ответ и не начинай каждый ответ с имени. "
          "Не начинай с фраз вроде «давайте подведём итог» и не упоминай совет, модели или редактора. "
@@ -75,6 +83,22 @@ STYLE = ("Правила стиля: всегда обращайся к собе
          "скажи об этом или уточни страну. Не обещай «абсолютной надёжности» и гарантированной доходности. "
          "Для вопросов о деньгах, здоровье и праве добавь одну короткую фразу, что это общая информация, "
          "а не консультация специалиста.")
+
+FILE_RULE = (
+    "Когда пользователь просит создать готовый файл, игру, симулятор, веб-страницу, скрипт, таблицу, конфиг или "
+    "документ для запуска/скачивания, всегда отдавай полный рабочий файл целиком (без обрывов и «допишите сами») "
+    "в блоке вида:\n"
+    "```file:имя_файла.расширение\n"
+    "<полное содержимое файла>\n"
+    "```\n"
+    "Например: ```file:game.html``` или ```file:script.py```. Рядом коротко и по делу опиши ключевые решения."
+)
+
+TEAM_RULE = (
+    "Работайте сплочённой командой специалистов над единым решением без противоречий и повторов: "
+    "один участник продумывает архитектуру и логику, другой — интерфейс и практическую реализацию, "
+    "третий — баланс,edge-cases и проверку на баги. Соберите всё в цельный, завершённый результат."
+)
 
 
 # ---------- квоты ----------
@@ -112,7 +136,44 @@ function hasSwear(s){
  return w.concat(w2).some(x=>BAD_WORD.test(x))}
 const SYS_RE=/^(Сообщение или имя содержат|Нельзя отправлять|Запрос отменён|Нет интернета|Не удалось связаться|Не подключено|Ошибка:|Сейчас лимиты|Дневной лимит|На сегодня общий лимит|Не удалось проанализировать|Не удалось прочитать фото|Фото сейчас)/;
 const ATT_DATA={};
+const GEN_FILES={};
 let chatSearch='';
+
+function mimeForFile(name){
+ const low=String(name||'').toLowerCase();
+ if(low.endsWith('.html')||low.endsWith('.htm'))return 'text/html;charset=utf-8';
+ if(low.endsWith('.json'))return 'application/json;charset=utf-8';
+ if(low.endsWith('.csv'))return 'text/csv;charset=utf-8';
+ if(low.endsWith('.md'))return 'text/markdown;charset=utf-8';
+ return 'text/plain;charset=utf-8';
+}
+function renderFilesBar(msgIdx,text){
+ const s=String(text||'');
+ const re=/```file:([^\n\r`]+)\r?\n([\s\S]*?)```/g;
+ const items=[];
+ let m,idx=0;
+ while((m=re.exec(s))!==null){
+  const fname=(m[1]||'file.txt').trim().replace(/[\\/:*?"<>|]+/g,'_').slice(0,80)||'file.txt';
+  const key=msgIdx+'_'+idx;
+  GEN_FILES[key]={name:fname,content:m[2]||''};
+  items.push(`<div class="dl-file-card"><span>📄 <b>${esc(fname)}</b></span><button type="button" data-dl="${key}">Скачать</button></div>`);
+  idx++;
+ }
+ return items.length?`<div class="dl-files">${items.join('')}</div>`:'';
+}
+function downloadGenFile(key){
+ const f=GEN_FILES[key];
+ if(!f)return;
+ const b=new Blob([f.content],{type:mimeForFile(f.name)});
+ const u=URL.createObjectURL(b);
+ const a=document.createElement('a');
+ a.href=u;
+ a.download=f.name;
+ document.body.appendChild(a);
+ a.click();
+ a.remove();
+ setTimeout(()=>URL.revokeObjectURL(u),2000);
+}
 
 // --- Офлайн-база вопросов и ответов (сохраняется в localStorage) ---
 function loadOfflineDeck(){
@@ -174,7 +235,6 @@ function searchOfflineAnswer(query){
   const top=scored.slice(0,2);
   return top.map(x=>`**${x.q}**\n${x.a}`).join('\n\n---\n\n')+'\n\n_(ответ из офлайн-памяти без интернета)_';
  }
- // запасной поиск по всей сохранённой истории чатов
  const histHits=[];
  for(const s of sessions){
   const msgs=s.messages||[];
@@ -301,7 +361,10 @@ FIXCSS = (".imgph{aspect-ratio:1;display:flex;flex-direction:column;align-items:
           "#attachMenu button,#attachMenu button:hover{background:transparent!important}"
           ".chat-search{width:100%;padding:8px 10px;border:1px solid var(--ln);border-radius:10px;background:transparent;font-size:13px;margin-bottom:8px;outline:none}"
           ".chat-tools{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}"
-          ".chat-tools button{font-size:12px;padding:5px 8px;border:1px solid var(--ln);border-radius:9px;background:transparent}")
+          ".chat-tools button{font-size:12px;padding:5px 8px;border:1px solid var(--ln);border-radius:9px;background:transparent}"
+          ".dl-files{display:flex;flex-direction:column;gap:8px;margin-top:10px}"
+          ".dl-file-card{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--ln);border-radius:10px;background:transparent}"
+          ".dl-file-card button{padding:6px 12px;border:1px solid var(--ln);border-radius:8px;background:transparent;cursor:pointer;font-weight:600}")
 
 
 def _sub(text, old, new, label):
@@ -329,7 +392,8 @@ def patch_page(page):
     else:
         print("[fixes] не найдено место для правки: блок картинок", flush=True)
     page = _sub(page, "if(b=t.closest('[data-c]'))",
-                "if(b=t.closest('[data-retry]')){retryImg(b.dataset.retry);return}\n if(b=t.closest('[data-c]'))", "retry")
+                "if(b=t.closest('[data-dl]')){downloadGenFile(b.dataset.dl);return}\n"
+                " if(b=t.closest('[data-retry]')){retryImg(b.dataset.retry);return}\n if(b=t.closest('[data-c]'))", "dl/retry")
     page = _sub(page, "<button data-rp=\"${i}\">${rt('btn')}</button>",
                 "${SYS_RE.test(m.text||'')?'':'<button data-rp=\"'+i+'\">'+rt('btn')+'</button>'}", "кнопка жалобы")
     page2 = re.sub(r"(msg\.shown=Math\.min\(full\.length,\(msg\.shown\|\|0\)\+step\);\s*)render\(\);",
@@ -348,7 +412,6 @@ def patch_page(page):
     page = _sub(page, "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
                 "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
                 "atts.forEach(x=>{delete ATT_DATA[x.id]});", "apiAtts")
-    # поиск, управление чатом и кнопка офлайн-шпаргалки
     page = _sub(page, '<div id="hl" class="hist-list"></div>',
                 '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
                 '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
@@ -359,7 +422,6 @@ def patch_page(page):
     page = _sub(page, "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
                 "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
                 "фильтр поиска")
-    # умный офлайн-поиск по сохранённым вопросам + автосохранение пар Q:/A: из ответа
     page = _sub(page,
                 "const a=memo()[nk(task)];\n const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';",
                 "const a=memo()[nk(task)]||searchOfflineAnswer(task);\n const txt=a?(a.includes('офлайн-памяти')||a.includes('истории чатов')?a:a+NOTE):'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете (или напишите «Запомни для офлайна: ...»), и потом он будет отвечать без сети.';",
@@ -369,7 +431,6 @@ def patch_page(page):
                 "if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text)){remember(effectiveTask,m.text);const savedN=parseAndStoreDeck(m.text);if(savedN>0)m.text+='\\n\\n✔ Сохранено в офлайн-память вопросов: '+savedN;}",
                 "автосохранение офлайн-вопросов")
     page = _sub(page, "applyLangUI();", "applyLangUI();updateOfflineBadge();", "счётчик офлайн-базы")
-    # голосовой ввод внутри меню «+» с прозрачной иконкой
     page = _sub(page, '<span id="addFileLbl">Добавить файл</span>\n    </button>',
                 '<span id="addFileLbl">Добавить файл</span>\n    </button>'
                 '<button type="button" onclick="toggleVoice()" style="background:transparent">'
@@ -442,7 +503,7 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
         for m in gem_models:
             if app.is_cancelled(job):
                 return "Запрос отменён."
-            url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (
+            url = "[https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s](https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s)" % (
                 urllib.parse.quote(m["id"]), os.environ.get(app.KEYS["gemini"], ""))
             try:
                 d = app.post(url, {}, body)
@@ -546,7 +607,14 @@ def apply(app, admin):
     app.has_profanity = has_profanity
 
     orig_with_now = app.with_now
-    app.with_now = lambda system, lang="ru", user_name="": orig_with_now(system, lang, user_name) + "\n" + STYLE
+
+    def with_now(system, lang="ru", user_name=""):
+        extra = STYLE + "\n" + FILE_RULE
+        if getattr(app, "_team_mode", False):
+            extra += "\n" + TEAM_RULE
+        return orig_with_now(system, lang, user_name) + "\n" + extra
+    app.with_now = with_now
+
     orig_now_context = app.now_context
     app.now_context = lambda lang="ru", user_name="": orig_now_context(lang, user_name).replace(
         "Обращайся к нему по имени естественно.", "Используй имя редко.")
@@ -595,6 +663,8 @@ def apply(app, admin):
         job.setdefault("ts", time.time())
         atts = attachments or []
         app._current_profile = classify_profile(task, bool(atts))
+        team = is_team_task(task, bool(atts))
+        app._team_mode = team
         code, uname = app.norm_lang(lang), (user_name or "").strip()[:40]
 
         if MEMORIZE_RE.search(task or ""):
@@ -609,6 +679,7 @@ def apply(app, admin):
             except Exception as e:
                 job["final"] = "Ошибка: %s" % str(e)[:200]
             finally:
+                app._team_mode = False
                 job["done"] = True
             return
 
@@ -624,9 +695,24 @@ def apply(app, admin):
             except Exception as e:
                 job["final"] = "Ошибка: %s" % str(e)[:200]
             finally:
+                app._team_mode = False
                 job["done"] = True
             return
-        return orig_run(job, task, history, names, editor, rounds, mode, fast, lang, attachments, user_name)
+
+        # На сложных задачах подключаем больше моделей (до 5) и не ограничиваем до 2
+        eff_mode = "council" if (team and mode in ("auto", "fast", None, "")) else mode
+        eff_fast = False if team else fast
+        eff_rounds = max(rounds or 1, 2) if (team and eff_mode == "council") else rounds
+        eff_names = list(names or [])
+        if not eff_names and team:
+            live = [m.get("name") for m in app.load()
+                    if m.get("kind", "text") == "text" and app.has_key(m) and not app.is_dead(m)]
+            eff_names = live[:5]
+
+        try:
+            return orig_run(job, task, history, eff_names, editor, eff_rounds, eff_mode, eff_fast, lang, attachments, user_name)
+        finally:
+            app._team_mode = False
     app.run = run
 
     orig_get, orig_post = app.H.do_GET, app.H.do_POST
