@@ -186,25 +186,27 @@ def post(url, headers, body):
         return json.load(r)
 
 
-def ask(m, system, prompt, lang="ru"):
+def ask(m, system, prompt, lang="ru", max_tokens=1100):
     sys_full = with_now(system, lang)
     p, key = m["provider"], os.environ.get(KEYS.get(m["provider"], ""), "")
     if p == "anthropic":
         d = post("https://api.anthropic.com/v1/messages",
                  {"x-api-key": key, "anthropic-version": "2023-06-01"},
-                 {"model": m["id"], "max_tokens": 2000, "system": sys_full,
+                 {"model": m["id"], "max_tokens": max_tokens, "system": sys_full,
                   "messages": [{"role": "user", "content": prompt}]})
         return "".join(b.get("text", "") for b in d["content"])
     if p == "gemini":
         url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (
             urllib.parse.quote(m["id"]), key)
         d = post(url, {}, {"systemInstruction": {"parts": [{"text": sys_full}]},
-                           "contents": [{"role": "user", "parts": [{"text": prompt}]}]})
+                           "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                           "generationConfig": {"maxOutputTokens": max_tokens}})
         return "".join(x.get("text", "") for x in d["candidates"][0]["content"]["parts"])
     base = m.get("base_url") or BASES[p]
     d = post(base + "/chat/completions", {"Authorization": "Bearer " + key},
-             {"model": m["id"], "messages": [{"role": "system", "content": sys_full},
-                                             {"role": "user", "content": prompt}]})
+             {"model": m["id"], "max_tokens": max_tokens,
+              "messages": [{"role": "system", "content": sys_full},
+                           {"role": "user", "content": prompt}]})
     return d["choices"][0]["message"]["content"]
 
 
@@ -220,9 +222,13 @@ def gen_image(m, prompt):
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 
-QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity")
+QUOTA_WORDS = ("quota", "insufficient", "exhausted", "billing", "credit", "limit", "overload", "too many", "capacity", "rate limit")
 DEAD = {}
 DEAD_FOR = int(os.environ.get("DEAD_FOR", "120"))
+
+
+def is_dead(m):
+    return (time.time() - DEAD.get(m["name"], 0)) < DEAD_FOR
 
 
 class Soft(Exception):
@@ -233,24 +239,29 @@ def is_cancelled(job):
     return bool(job and job.get("cancel"))
 
 
-def is_obvious_simple(task: str) -> bool:
+def classify_local(task: str) -> str:
     s = (task or "").strip()
-    if len(s) <= 85 and "\n" not in s:
-        low = s.lower()
-        if any(low.startswith(p) for p in (
-            "когда ", "кто ", "где ", "сколько ", "что такое ", "кто такой ",
-            "переведи ", "when ", "who ", "where ", "how many ", "what is ",
-            "երբ ", "ո՞վ ", "որտե՞ղ ", "քանի՞ "
-        )):
-            return True
-    return False
+    low = s.lower()
+    if any(w in low for w in (
+        "нарисуй", "сгенерируй", "3d-рендер", "3d рендер", "картинк", "арт",
+        "draw ", "generate ", "render ", "նկարիր", "ստեղծիր"
+    )):
+        return "image"
+    complex_markers = (
+        "напиши код", "код ", "python", "javascript", "html", "sql", "архитектур",
+        "сравни", "разбери", "почему ", "как сделать", "пошагов", "план ", "проанализируй",
+        "оптимизируй", "исправь ошибку", "write code", "explain ", "compare ", "plan "
+    )
+    if len(s) > 130 or "\n" in s or any(w in low for w in complex_markers):
+        return "council"
+    return "fast"
 
 
-def ask_checked(m, system, prompt, lang="ru"):
+def ask_checked(m, system, prompt, lang="ru", max_tokens=1100):
     try:
         if m.get("kind") == "image":
             return gen_image(m, prompt)
-        return ask(m, system, prompt, lang)
+        return ask(m, system, prompt, lang, max_tokens=max_tokens)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")[:300].lower()
         if e.code in (402, 403, 404, 429, 500, 502, 503, 504, 529) or "1010" in body or (
@@ -268,6 +279,7 @@ def fallbacks(m):
     return sorted(
         allm,
         key=lambda x: (
+            1 if is_dead(x) else 0,
             0 if x["name"] in pref else 1,
             pref.index(x["name"]) if x["name"] in pref else 0,
             0 if x.get("provider") != m.get("provider") else 1,
@@ -275,14 +287,15 @@ def fallbacks(m):
     )
 
 
-def safe(m, system, prompt, lang="ru", job=None):
-    for c in [m] + fallbacks(m):
+def safe(m, system, prompt, lang="ru", job=None, max_tokens=1100):
+    candidates = [m] + fallbacks(m)
+    for idx, c in enumerate(candidates):
         if is_cancelled(job):
             return "(отменено)", None
-        if time.time() - DEAD.get(c["name"], 0) < DEAD_FOR:
+        if idx > 0 and is_dead(c):
             continue
         try:
-            out = ask_checked(c, system, prompt, lang).strip()
+            out = ask_checked(c, system, prompt, lang, max_tokens=max_tokens).strip()
             if is_cancelled(job):
                 return "(отменено)", None
             if c is not m:
@@ -295,12 +308,13 @@ def safe(m, system, prompt, lang="ru", job=None):
             if c is m:
                 return "[ошибка: %s]" % str(e)[:200], None
             DEAD[c["name"]] = time.time()
-    return "Сейчас не удалось получить ответ от моделей — проверь ключи API в Render → Environment или попробуй ещё раз.", None
+    return "Сейчас лимиты провайдеров временно исчерпаны — подожди 1–2 минуты и повтори запрос.", None
 
 
 def mkbase(history, task, lang="ru"):
-    ctx = "\n".join("%s: %s" % (h["role"], h["text"]) for h in history[-4:])
-    return f"{now_context(lang)}\nКонтекст диалога:\n%s\n\nЗадача пользователя: %s" % (ctx or "(нет)", task)
+    recent = history[-3:]
+    ctx = "\n".join("%s: %s" % (h["role"], (h["text"] or "")[:320]) for h in recent)
+    return f"{now_context(lang)}\nКонтекст:\n%s\n\nЗадача: %s" % (ctx or "(нет)", task)
 
 
 def make_images(job, task, names, lang="ru"):
@@ -313,20 +327,27 @@ def make_images(job, task, names, lang="ru"):
         job["final"] = "Генератор картинок не подключён."
         job["done"] = True
         return
-    texts = [x for x in load() if has_key(x) and x.get("kind", "text") == "text"]
-    enh = next((x for x in texts if "Groq" in x["name"] or "Flash" in x["name"]), None) or (texts[0] if texts else None)
     prompt = task
+    texts = [x for x in load() if has_key(x) and not is_dead(x) and x.get("kind", "text") == "text"]
+    enh = next((x for x in texts if "Flash-Lite" in x["name"] or "Groq" in x["name"]), None) or (texts[0] if texts else None)
     if enh and not is_cancelled(job):
-        t = safe(enh, "Преврати запрос в один подробный промпт для генератора изображений на английском "
-                      "(сюжет, стиль, свет, композиция). Верни только промпт.", task, lang, job)[0]
-        if t and not t.startswith("[ошибка") and t != "(отменено)":
+        t = safe(
+            enh,
+            "Преврати запрос в один краткий точный промпт на английском для генератора картинок. Только промпт.",
+            task,
+            lang,
+            job,
+            max_tokens=160,
+        )[0]
+        if t and not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты") and t != "(отменено)":
             prompt = t
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
         return
-    with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job)[0]), models))
+    selected = models[:2]
+    with ThreadPoolExecutor(min(2, len(selected) or 1)) as ex:
+        res = list(ex.map(lambda m: (m, safe(m, "", prompt, lang, job)[0]), selected))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
@@ -337,27 +358,25 @@ def make_images(job, task, names, lang="ru"):
     job["done"] = True
 
 
-CLASSIFY = ("Ответь одним словом. IMAGE: человек просит нарисовать, сгенерировать или создать картинку, "
-            "иллюстрацию, логотип, фото, 3D-рендер. SIMPLE: короткий фактический или бытовой вопрос, ответ можно дать "
-            "сразу (дата, факт, перевод, определение). COMPLEX: нужен анализ, код, план, сравнение, "
-            "длинный текст или высок риск ошибки.")
 EDITOR_PREF = [
+    "Gemini 2.5 Flash-Lite",
     "Gemini Flash (бесплатно)",
-    "GPT-OSS 120B · Groq",
-    "Nemotron 3 Ultra · OpenRouter",
-    "Muse Ember 1.1 · OpenRouter",
+    "Llama 3.3 70B · Groq",
+    "GPT-OSS 20B · Groq",
 ]
 FAST_PREF = [
-    "Llama 3.3 70B · Groq",
     "Gemini 2.5 Flash-Lite",
+    "Llama 3.3 70B · Groq",
     "GPT-OSS 20B · Groq",
-    "Gemma 4 26B A4B · OpenRouter",
+    "Gemini Flash (бесплатно)",
 ]
-COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "3"))
+COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "2"))
 
 
-def pick(models, prefs):
-    return next((m for p in prefs for m in models if m["name"] == p), None) or (models[0] if models else None)
+def pick_live(models, prefs):
+    live = [m for m in models if not is_dead(m)]
+    pool = live or models
+    return next((m for p in prefs for m in pool if m["name"] == p), None) or (pool[0] if pool else None)
 
 
 def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru"):
@@ -370,33 +389,24 @@ def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang=
         allm = load()
         keyed = [m for m in allm if has_key(m) and m.get("kind", "text") == "text"]
         imgs = [m["name"] for m in allm if has_key(m) and m.get("kind") == "image"]
-        fm = next((m for m in keyed if m["name"] == fast), None) or pick(keyed, FAST_PREF)
+        fm = next((m for m in keyed if m["name"] == fast and not is_dead(m)), None) or pick_live(keyed, FAST_PREF)
         if mode == "auto":
-            low = (task or "").lower()
-            if any(w in low for w in ("нарисуй", "сгенерируй", "3d-рендер", "3d рендер", "картинк", "арт", "draw ", "generate ")):
-                mode = "image"
-            elif is_obvious_simple(task) and fm:
-                mode = "fast"
-            elif fm:
-                v = safe(fm, CLASSIFY, task, code, job)[0].upper()
-                if is_cancelled(job):
-                    job["final"] = "Запрос отменён."
-                    job["done"] = True
-                    return
-                mode = "image" if "IMAGE" in v else "council" if "COMPLEX" in v else "fast"
+            mode = classify_local(task)
         if mode == "image":
-            return make_images(job, task, names or imgs[:3], code)
+            return make_images(job, task, names or imgs[:2], code)
         if not keyed:
             job["final"] = "Не подключено ни одной модели. Добавьте API-ключи в настройках сервера (Render → Environment)."
             job["done"] = True
             return
         if mode == "fast" and fm:
-            ans = safe(fm, "Отвечай точно и кратко.", mkbase(history, task, code), code, job)[0]
+            ans = safe(fm, "Отвечай точно, кратко и по делу.", mkbase(history, task, code), code, job, max_tokens=500)[0]
             job["final"] = "Запрос отменён." if is_cancelled(job) else ans
             job["done"] = True
             return
-        part = names or [m["name"] for m in keyed[:COUNCIL_MAX]]
-        council(job, task, history, part, editor or pick(keyed, EDITOR_PREF)["name"], rounds, code)
+        live_keyed = [m for m in keyed if not is_dead(m)] or keyed
+        part = names or [m["name"] for m in live_keyed[:COUNCIL_MAX]]
+        ed_model = next((m for m in keyed if m["name"] == editor), None) or pick_live(keyed, EDITOR_PREF)
+        council(job, task, history, part, ed_model["name"] if ed_model else None, 1, code)
     except Exception as e:
         job["final"] = "Ошибка: %s" % str(e)[:200]
         job["done"] = True
@@ -406,51 +416,47 @@ def council(job, task, history, names, editor, rounds, lang="ru"):
     code = norm_lang(lang)
     lang_name = LANG_CONFIG[code]["lang_name"]
     ev = job["events"]
-    models = [m for m in load() if m["name"] in names and has_key(m)]
+    models = [m for m in load() if m["name"] in names and has_key(m)][:COUNCIL_MAX]
     job["names"] = [m["name"] for m in models]
     base = mkbase(history, task, code)
-    sys1 = f"Ты участник совета ИИ. Дай сильный, точный ответ на {lang_name} языке. Кратко и по делу."
+    sys1 = f"Ты участник совета ИИ. Дай точный и полезный ответ на {lang_name} языке. Кратко и без воды."
     answers = {}
-    ev.append({"who": "Комната", "text": "Раунд 1: каждая модель отвечает самостоятельно"})
-    with ThreadPoolExecutor(min(8, len(models) or 1)) as ex:
-        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job)), models))
+    ev.append({"who": "Комната", "text": "Совет: участники готовят ответы"})
+    with ThreadPoolExecutor(min(2, len(models) or 1)) as ex:
+        res = list(ex.map(lambda m: (m, safe(m, sys1, base, code, job, max_tokens=850)), models))
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
         return
     for m, (t, via) in res:
         ev.append({"who": m["name"], "text": t, "via": via})
-        if not t.startswith("[ошибка"):
+        if not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты"):
             answers[m["name"]] = t
-    for r in range(2, rounds + 1):
-        if is_cancelled(job) or len(answers) < 2:
-            break
-        ev.append({"who": "Комната", "text": "Раунд %d: критика и улучшение" % r})
-        alive = [m for m in models if m["name"] in answers]
-        board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
-        sys2 = (f"Ты участник совета ИИ. Ниже ответы коллег. Найди в них ошибки, возьми лучшее "
-                f"и напиши улучшенный ответ на {lang_name} языке. Сначала одна строка 'Критика:' затем 'Ответ:'.")
-        with ThreadPoolExecutor(min(8, len(alive))) as ex:
-            res = list(ex.map(lambda m: (m, safe(m, sys2, base + "\n\nОтветы коллег:\n" + board, code, job)), alive))
-        if is_cancelled(job):
-            break
-        for m, (t, via) in res:
-            ev.append({"who": m["name"], "text": t, "via": via})
-            if not t.startswith("[ошибка"):
-                answers[m["name"]] = t
     if is_cancelled(job):
         job["final"] = "Запрос отменён."
         job["done"] = True
         return
-    ed = next((m for m in models if m["name"] == editor), None) or (models[0] if models else None)
-    if not ed or not answers:
-        job["final"] = "Нет ответов: проверьте API-ключи и id моделей (см. комнату обсуждения)."
+    ed = next((m for m in models if m["name"] == editor and not is_dead(m)), None)
+    if not ed:
+        all_live = [m for m in load() if has_key(m) and m.get("kind", "text") == "text" and not is_dead(m)]
+        ed = next((m for m in all_live if m["name"] == editor), None) or (all_live[0] if all_live else (models[0] if models else None))
+    if not answers:
+        job["final"] = "Сейчас лимиты моделей временно исчерпаны. Подожди 1–2 минуты и повтори вопрос."
+    elif len(answers) == 1:
+        job["final"] = next(iter(answers.values()))
+    elif not ed:
+        job["final"] = next(iter(answers.values()))
     else:
         ev.append({"who": "Комната", "text": "Редактор (%s) собирает итог" % ed["name"]})
-        board = "\n\n".join("### %s\n%s" % (k, v) for k, v in answers.items())
-        job["final"] = safe(ed, f"Ты главный редактор совета ИИ. Собери из ответов один лучший итог на {lang_name} языке, "
-                                "без упоминания совета и моделей. Исправь ошибки.",
-                            base + "\n\nМатериалы:\n" + board, code, job)[0]
+        board = "\n\n".join("### %s\n%s" % (k, v[:900]) for k, v in answers.items())
+        job["final"] = safe(
+            ed,
+            f"Ты главный редактор. Объедини ответы в один чёткий и точный итог на {lang_name} языке, без упоминания совета и моделей.",
+            base + "\n\nОтветы:\n" + board,
+            code,
+            job,
+            max_tokens=1100,
+        )[0]
     job["done"] = True
 
 
@@ -593,7 +599,10 @@ header b{flex:1}header button{background:none;border:0;font-size:22px;padding:4p
 #log{flex:1;overflow-y:auto;padding:20px 14px;-webkit-overflow-scrolling:touch}
 .col{max-width:780px;margin:0 auto}
 .u{background:var(--ac);color:#fff;padding:10px 14px;border-radius:18px 18px 4px 18px;margin:18px 0 12px auto;width:fit-content;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere}
-.a{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 6px}
+.a{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 6px;animation:fadeIn .22s ease-out}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.a.typing::after{content:"";display:inline-block;width:7px;height:1.05em;margin-left:3px;vertical-align:-2px;background:var(--ac);border-radius:2px;animation:blink .85s steps(1) infinite}
+@keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
 .a pre{white-space:pre;overflow-x:auto;background:var(--pn);border:1px solid var(--ln);border-radius:10px;padding:10px;font-size:14px}
 .a code{background:var(--as);padding:1px 5px;border-radius:5px;font-size:.92em}.a pre code{background:none;padding:0}
 .a h4{margin:10px 0 2px;font-size:16px}.a ul{margin:4px 0;padding-left:22px}
@@ -678,7 +687,7 @@ const I18N={
   footLabel:'Language & time',copy:'Copy',copied:'Copied',
   ex:['Create a 30-day mobile app launch plan','When was Cristiano Ronaldo born?','Draw an astronaut cat in 3D render style']}
 };
-let models=[],sessions=[],activeId=null,busy=false,activeJobId=null,pollTimer=null,pass=localStorage.pass||'';
+let models=[],sessions=[],activeId=null,busy=false,activeJobId=null,pollTimer=null,typeTimer=null,pass=localStorage.pass||'';
 let cfg=JSON.parse(localStorage.cfg||'{"on":null,"img":null,"ed":null,"fast":null,"mode":"auto","rd":1,"lang":"ru"}');
 if(!cfg.lang)cfg.lang='ru';
 function loadSessions(){
@@ -706,6 +715,29 @@ function ensureActiveSession(firstUserText){
  }
  return cur;
 }
+function stopTypeAnim(finishAll){
+ if(typeTimer){clearInterval(typeTimer);typeTimer=null}
+ if(finishAll){
+  sessions.forEach(s=>(s.messages||[]).forEach(m=>{
+   if(m.role==='assistant'&&typeof m.shown==='number'&&m.text){m.shown=m.text.length}
+  }));
+ }
+}
+function animateMessageText(msg){
+ stopTypeAnim(false);
+ const full=msg.text||'';
+ if(!full){msg.shown=0;render();return}
+ const step=full.length>600?18:full.length>220?9:4;
+ msg.shown=Math.min(full.length,msg.shown||0);
+ render();
+ typeTimer=setInterval(()=>{
+  msg.shown=Math.min(full.length,(msg.shown||0)+step);
+  render();
+  if(msg.shown>=full.length){
+   clearInterval(typeTimer);typeTimer=null;
+  }
+ },22);
+}
 function setBusy(v){
  busy=v;
  $('#b').textContent=v?'■':'↑';
@@ -716,13 +748,14 @@ function setBusy(v){
 async function cancelRequest(){
  if(!busy)return;
  if(pollTimer){clearTimeout(pollTimer);pollTimer=null}
+ stopTypeAnim(true);
  const jid=activeJobId;
  activeJobId=null;
  if(jid){try{await api('/api/cancel',{id:jid})}catch(e){}}
  const cur=sessions.find(s=>s.id===activeId);
  const last=cur&&cur.messages&&cur.messages[cur.messages.length-1];
  if(last&&last.role==='assistant'&&!last.done){
-  last.done=true;last.open=false;last.text=last.text||'Запрос отменён.';
+  last.done=true;last.open=false;last.text=last.text||'Запрос отменён.';last.shown=last.text.length;
   saveSessions();
  }
  setBusy(false);renderHistory();render(1);
@@ -753,12 +786,14 @@ function renderHistory(){
 $('#hl').onclick=e=>{
  const btn=e.target.closest('[data-sid]');
  if(!btn||busy)return;
+ stopTypeAnim(true);
  activeId=btn.dataset.sid;
  document.body.classList.remove('open');
  renderHistory();render(1);
 };
 function startFreshChat(){
  if(busy)return;
+ stopTypeAnim(true);
  saveSessions();
  activeId=null;
  document.body.classList.remove('open');
@@ -781,15 +816,22 @@ function render(keep){
   if(m.open)h+=ev.map((e,j)=>e.who=='Комната'?`<div class="ev st">${esc(e.text)}</div>`:
    `<div class="ev ${m.exp&&m.exp[j]?'x':''}" data-e="${i}:${j}"><div class="w"><span class="dot" style="background:${col(e.who)}"></span>${e.who}</div><div class="b">${esc(e.text)}</div></div>`).join('');
   h+='</div>'}
-  else if(!m.done)h+=`<div class="room"><div class="rh"><span class="spin"></span><span class="t">${m.mode=='image'?'Рисую…':'Думаю…'}</span></div></div>`;
+  else if(!m.done)h+=`<div class="room"><div class="rh"><span class="spin"></span><span class="t">${m.mode=='image'?'Рисую…':'Печатаю ответ…'}</span></div></div>`;
   if(m.images&&m.images.length)h+=`<div class="grid">${m.images.map(x=>x.url?`<figure><a href="${x.url.replace(/"/g,'%22')}" target="_blank"><img src="${x.url.replace(/"/g,'%22')}" loading="lazy"></a><figcaption>${x.who}</figcaption></figure>`:`<figure><figcaption>${x.who}: не получилось</figcaption></figure>`).join('')}</div>`;
-  if(m.done&&m.text)h+=`<div class="a">${md(m.text)}</div><div class="tools"><button data-c="${i}">${d.copy}</button></div>`;
+  if(m.done&&m.text){
+   const full=m.text;
+   const shownLen=(typeof m.shown==='number')?m.shown:full.length;
+   const isTyping=shownLen<full.length;
+   const partText=full.slice(0,shownLen);
+   h+=`<div class="a ${isTyping?'typing':''}" data-m="${i}">${md(partText)}</div><div class="tools"><button data-c="${i}">${d.copy}</button></div>`;
+  }
  });
  $('#col').innerHTML=h;if(near||keep)L.scrollTop=1e9}
 $('#col').onclick=e=>{const t=e.target,d=tr(),chat=currentMessages();let b;
  if(b=t.closest('[data-ex]')){$('#t').value=b.dataset.ex;$('#t').focus();return}
  if(b=t.closest('[data-r]')){const m=chat[b.dataset.r];m.open=!m.open;render();return}
  if(b=t.closest('[data-e]')){const[i,j]=b.dataset.e.split(':');const m=chat[i];m.exp=m.exp||{};m.exp[j]=!m.exp[j];render();return}
+ if(b=t.closest('[data-m]')){const m=chat[b.dataset.m];if(m&&m.text&&m.shown<m.text.length){stopTypeAnim(false);m.shown=m.text.length;render();return}}
  if(b=t.closest('[data-c]')){navigator.clipboard&&navigator.clipboard.writeText(chat[b.dataset.c].text);b.textContent=d.copied;setTimeout(()=>b.textContent=d.copy,1500)}};
 const T=$('#t');T.oninput=()=>{T.style.height='auto';T.style.height=Math.min(T.scrollHeight,window.innerHeight*.4)+'px'};
 T.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&matchMedia('(min-width:821px)').matches){e.preventDefault();$('#f').requestSubmit()}};
@@ -801,17 +843,19 @@ function offline(task){
  T.value='';T.style.height='auto';
  const cur=ensureActiveSession(task),chat=cur.messages;
  const a=memo()[nk(task)];
- chat.push({role:'user',text:task},{role:'assistant',room:[],names:[],done:true,text:a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.'});
- saveSessions();renderHistory();render(1);
+ const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';
+ chat.push({role:'user',text:task},{role:'assistant',room:[],names:[],done:true,text:txt,shown:0});
+ saveSessions();renderHistory();render(1);animateMessageText(chat[chat.length-1]);
 }
 $('#f').onsubmit=async e=>{e.preventDefault();
  if(busy){cancelRequest();return}
  const task=T.value.trim();if(!task)return;
  if(!navigator.onLine){offline(task);return}
+ stopTypeAnim(true);
  setBusy(true);T.value='';T.style.height='auto';
  const cur=ensureActiveSession(task),chat=cur.messages;
  const hist=chat.filter(m=>m.role=='user'||m.done).map(m=>({role:m.role,text:m.text||''})).filter(m=>m.text);
- chat.push({role:'user',text:task});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',mode:'auto'};chat.push(m);
+ chat.push({role:'user',text:task});const m={role:'assistant',room:[],names:[],open:true,done:false,text:'',shown:0,mode:'auto'};chat.push(m);
  saveSessions();renderHistory();render(1);
  try{const {id}=await api('/api/ask',{task,history:hist,mode:'auto',lang:cfg.lang});
   activeJobId=id;let n=0;
@@ -821,15 +865,21 @@ $('#f').onsubmit=async e=>{e.preventDefault();
    const d=await api('/api/job?id='+id+'&since='+n);
    if(!busy||activeJobId!==id)break;
    m.room.push(...d.events);n+=d.events.length;if(d.names&&d.names.length)m.names=d.names;
-   if(d.done){m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|\[ошибка)/.test(m.text))remember(task,m.text)}
-   render();if(d.done)break
+   if(d.done){
+    m.text=d.final||'';m.images=d.images||[];m.done=true;m.open=false;m.shown=0;
+    if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|\[ошибка)/.test(m.text))remember(task,m.text);
+    render();
+    if(m.text)animateMessageText(m);
+    break;
+   }
+   render();
   }
- }catch(x){if(busy){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true}}
+ }catch(x){if(busy){const a=memo()[nk(task)];m.text=a?a+NOTE:'Не удалось связаться с сервером.';m.done=true;m.shown=0;render();if(m.text)animateMessageText(m)}}
  if(pollTimer){clearTimeout(pollTimer);pollTimer=null}
  activeJobId=null;
  saveSessions();setBusy(false);renderHistory();render(1)};
 sessions.forEach(s=>{
- (s.messages||[]).forEach(m=>{if(m.role=='assistant'&&!m.done){m.done=true;m.text=m.text||'(прервано)'}})
+ (s.messages||[]).forEach(m=>{if(m.role=='assistant'&&!m.done){m.done=true;m.text=m.text||'(прервано)'}if(m.role=='assistant'&&m.text){m.shown=m.text.length}})
 });
 saveSessions();
 activeId=null;
