@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.environ.get("DATA_FILE", os.path.join(HERE, "data.json"))
 LOCK = threading.RLock()
 START = time.time()
-STATS = {"asks": 0}
+STATS = {"asks": 0, "models": {}}
 MODEL_METRICS = {}
 FAILS, RATE = {}, {}
 APP = None
@@ -41,6 +41,8 @@ def _rec_model(name, ok=None, status=None, switched=False):
             m["ts"] = time.time()
         if switched:
             m["switches"] += 1
+        STATS.setdefault("models", {})[name] = dict(m)
+    _save()
 
 
 # ---------- хранилище: файл или постоянная база Upstash Redis ----------
@@ -84,7 +86,10 @@ def _load():
                     LAST[k] = raw
             raw_stats = _r("GET", PREFIX + "stats")
             if raw_stats:
-                STATS.update(json.loads(raw_stats))
+                st_loaded = json.loads(raw_stats)
+                STATS.update(st_loaded)
+                if isinstance(st_loaded.get("models"), dict):
+                    MODEL_METRICS.update(st_loaded["models"])
                 LAST["stats"] = raw_stats
             STORE["ready"], STORE["error"] = True, ""
             print("[admin] Upstash подключён успешно.", flush=True)
@@ -100,6 +105,8 @@ def _load():
                     DATA[k] = loaded[k]
             if "stats" in loaded and isinstance(loaded["stats"], dict):
                 STATS.update(loaded["stats"])
+                if isinstance(loaded["stats"].get("models"), dict):
+                    MODEL_METRICS.update(loaded["stats"]["models"])
     except Exception:
         pass
 
@@ -123,6 +130,7 @@ def _flush():
         if _timer is not None:
             _timer.cancel()
             _timer = None
+        STATS["models"] = {k: dict(v) for k, v in MODEL_METRICS.items()}
         snap = {k: json.dumps(DATA[k], ensure_ascii=False) for k in DB_KEYS}
         snap["stats"] = json.dumps(STATS, ensure_ascii=False)
     try:
@@ -194,7 +202,6 @@ def check_pw(pw, stored):
 
 
 def create_user(name, email="", password="", note=""):
-    """Её же можно вызывать из будущей регистрации на сайте."""
     name, email = (name or "").strip(), (email or "").strip().lower()
     if not name:
         raise ValueError("Укажите имя")
@@ -242,7 +249,6 @@ def _prune_bucket(bucket, ip, t, window):
 
 
 def admin_state(h):
-    """'off' (пароль не задан), 'locked', True или False."""
     pw = os.environ.get("ADMIN_PASSWORD")
     if not pw:
         return "off"
@@ -305,6 +311,20 @@ def _report(h, kind):
     return True
 
 
+def _models_source():
+    if STORE["mode"] == "upstash" and STORE["ready"]:
+        try:
+            if _r("GET", PREFIX + "models"):
+                return "Upstash Redis"
+        except Exception:
+            pass
+    if os.path.exists(RUNTIME):
+        return "models.runtime.json"
+    if os.path.exists(ORIG_CFG):
+        return "models.json"
+    return "DEFAULT (app.py)"
+
+
 # ---------- данные и действия панели ----------
 def snapshot():
     app, now = APP, time.time()
@@ -330,6 +350,7 @@ def snapshot():
             "dead": left > 0, "dead_left": left,
             "calls": mt.get("calls", 0), "ok": mt.get("ok", 0), "err": mt.get("err", 0),
             "switches": mt.get("switches", 0), "last_status": mt.get("last", "ожидание"),
+            "last_ts": mt.get("ts", 0),
         })
     ev24 = [e for e in events_copy if now - e["ts"] < 86400]
     ov = {"asks": asks_count, "uptime": int(now - START),
@@ -341,6 +362,7 @@ def snapshot():
           "models_ready": sum(1 for m in models if m["key"] and not m["disabled"]), "models_total": len(models),
           "cooldown": cool, "storage": STORE["mode"], "storage_ok": STORE["ready"] or not REMOTE,
           "storage_error": STORE["error"], "models_custom": APP.CFG == RUNTIME,
+          "models_source": _models_source(),
           "telegram": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))}
     return {"overview": ov, "reports": reports_copy[::-1], "events": events_copy[::-1],
             "users": [public_user(u) for u in users_copy], "models": models,
@@ -666,7 +688,7 @@ h3{margin:0 0 8px;font-size:16px}
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let pw=sessionStorage.apw||'',D=null,tab='ov';
+let pw=sessionStorage.apw||'',D=null,tab='ov',mFilter='all';
 const fmt=t=>t?new Date(t*1000).toLocaleString():'—';
 const dur=s=>s>86400?Math.floor(s/86400)+' дн':s>3600?Math.floor(s/3600)+' ч':Math.floor(s/60)+' мин';
 async function call(path,body){
@@ -682,7 +704,7 @@ function tabs(){const o=D.overview;
 function view(){tabs();({ov:vOv,rp:vRp,ev:vEv,us:vUs,md:vMd})[tab]()}
 function vOv(){const o=D.overview;const st=o.storage=='upstash'?(o.storage_ok?'<div class="note" style="color:var(--ok);border-color:var(--ok)">✔ Данные сохраняются в Upstash и переживают перезапуски сервера.</div>':'<div class="note">⚠ Хранилище Upstash недоступно ('+esc(o.storage_error)+'). Изменения пока только в памяти сервера.</div>'):'<div class="note">⚠ Постоянное хранилище не подключено: данные стираются при перезапуске сервера.</div>';
  const c=(n,l)=>`<div class="card" style="margin:0"><div class="num">${n}</div><div class="lbl">${l}</div></div>`;
- $('#v').innerHTML=`${st}<div class="meta" style="margin-bottom:10px">${o.telegram?'Уведомления в Telegram включены.':'Telegram не подключён (необязательно).'}</div>
+ $('#v').innerHTML=`${st}<div class="meta" style="margin-bottom:10px">${o.telegram?'Уведомления в Telegram включены.':'Telegram не подключён (необязательно).'} Источник списка моделей: <b>${esc(o.models_source||'models.json')}</b></div>
  <div class="grid">${c(o.reports_new,'новых жалоб')}${c(o.errors_24h,'ошибок за 24 ч')}${c(o.limits_24h,'лимитов моделей за 24 ч')}${c(o.asks,'запросов всего')}${c(o.users_total,'пользователей')}${c(o.models_ready+' из '+o.models_total,'моделей готово')}${c(dur(o.uptime),'работает с запуска')}</div>
  <div class="card"><h3>Модели на паузе</h3>${o.cooldown.length?o.cooldown.map(x=>`<div>${esc(x.name)} <span class="meta">ещё ${x.left} сек</span></div>`).join(''):'<span class="meta">Все доступны.</span>'}<div class="row"><button class="btn" data-a="cd_reset">Сбросить паузы моделей</button></div></div>
  <div class="card"><h3>Копия данных</h3><div class="meta">Скачайте жалобы, ошибки и список пользователей (без паролей) себе на телефон.</div><div class="row"><button class="btn" data-a="export">Скачать копию (JSON)</button></div></div>`}
@@ -704,17 +726,22 @@ function vUs(){const L=D.users;
  +(L.length?L.map(u=>`<div class="card"><b>${esc(u.name)}</b> ${u.blocked?'<span class="badge er">заблокирован</span>':'<span class="badge ok">активен</span>'}
  <div class="meta">${esc(u.email)||'без email'} · создан ${fmt(u.created)} · вход ${fmt(u.last_seen)} · пароль ${u.has_password?'задан (скрыт)':'не задан'}</div>${u.note?`<div class="meta">${esc(u.note)}</div>`:''}
  <div class="row"><button class="btn" data-a="u_block" data-id="${u.id}" data-b="${u.blocked?0:1}">${u.blocked?'Разблокировать':'Заблокировать'}</button><button class="btn" data-a="u_pw" data-id="${u.id}">Новый пароль</button><button class="btn d" data-a="u_del" data-id="${u.id}">Удалить</button></div></div>`).join(''):'<div class="card meta">Пользователей пока нет.</div>')}
-function vMd(){const L=D.models;
+function vMd(){const all=D.models;
+ const F=[['all','Все ('+all.length+')'],['key','С ключом ('+all.filter(x=>x.key).length+')'],['nokey','Без ключа ('+all.filter(x=>!x.key).length+')'],['dead','На паузе ('+all.filter(x=>x.dead).length+')'],['err','С ошибками ('+all.filter(x=>(x.err||0)>0).length+')']];
+ const L=all.filter(x=>mFilter=='key'?x.key:mFilter=='nokey'?!x.key:mFilter=='dead'?x.dead:mFilter=='err'?((x.err||0)>0):true);
  $('#v').innerHTML=`<div class="card"><h3>Добавить модель</h3><input id="mn" placeholder="Название (как увидят в списке)">
  <select id="mp">${D.providers.map(p=>`<option>${p}</option>`).join('')}</select><input id="mi" placeholder="ID модели у провайдера">
  <select id="mk"><option value="text">Текст</option><option value="image">Картинки</option></select>
  <div class="row"><button class="btn p" data-a="m_add">Добавить</button><button class="btn" data-a="cd_reset">Сбросить паузы</button><button class="btn" data-a="m_seed">Загрузить полный список из кода</button>${D.overview.models_custom?'<button class="btn" data-a="m_reset">Вернуть список из GitHub</button>':''}</div>
- <div class="meta" style="margin-top:8px">Ключ провайдера должен быть в Render → Environment. Правки ${D.overview.storage=='upstash'?'сохраняются в Upstash':'живут до перезапуска'}.</div></div>`
+ <div class="row" style="align-items:center"><select id="testProv" style="max-width:240px;margin:0"><option value="">Провайдер для точечной проверки…</option>${D.providers.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('')}</select><button class="btn" data-a="m_test_prov">Проверить провайдер</button></div>
+ <div class="meta" style="margin-top:8px">Источник: <b>${esc(D.overview.models_source||'models.json')}</b>. Правки ${D.overview.storage=='upstash'?'сохраняются в Upstash':'живут до перезапуска'}.</div></div>
+ <div class="row" style="margin:0 0 10px">${F.map(([k,lbl])=>`<button class="btn ${mFilter==k?'p':''}" data-mflt="${k}">${lbl}</button>`).join('')}</div>`
  +L.map((m,idx)=>`<div class="card"><b>${idx+1}. ${esc(m.name)}</b> ${m.key?'<span class="badge ok">ключ есть</span>':'<span class="badge er">нет ключа</span>'} ${m.disabled?'<span class="badge wn">выключена</span>':''} ${m.dead?'<span class="badge wn">пауза '+m.dead_left+'с</span>':''}
  <div class="meta">${esc(m.provider)} · <code>${esc(m.id)}</code> · ${m.kind=='image'?'картинки':'текст'}</div>
- <div class="meta" style="margin-top:4px">Вызовы: <b>${m.calls||0}</b> · OK: <b>${m.ok||0}</b> · Ошибок: <b>${m.err||0}</b> · Замен: <b>${m.switches||0}</b> · Статус: <b>${esc(m.last_status||'ожидание')}</b></div>
+ <div class="meta" style="margin-top:4px">Вызовы: <b>${m.calls||0}</b> · OK: <b>${m.ok||0}</b> · Ошибок: <b>${m.err||0}</b> · Замен: <b>${m.switches||0}</b> · Статус: <b>${esc(m.last_status||'ожидание')}</b> · Активность: <b>${fmt(m.last_ts)}</b></div>
  <div class="row"><button class="btn" data-a="m_tog" data-n="${esc(m.name)}" data-d="${m.disabled?0:1}">${m.disabled?'Включить':'Выключить'}</button><button class="btn d" data-a="m_del" data-n="${esc(m.name)}">Удалить</button></div></div>`).join('')}
 document.addEventListener('click',async e=>{
+ const flt=e.target.closest('[data-mflt]');if(flt){mFilter=flt.dataset.mflt;view();return}
  const t=e.target.closest('[data-tab],[data-a]');if(!t)return;
  if(t.dataset.tab){tab=t.dataset.tab;view();return}
  const a=t.dataset.a,id=t.dataset.id,v=x=>($(x)||{}).value||'';
@@ -733,6 +760,7 @@ document.addEventListener('click',async e=>{
  if(a=='m_add')return act({action:'model_add',name:v('#mn'),provider:v('#mp'),id:v('#mi'),kind:v('#mk')});
  if(a=='m_tog')return act({action:'model_toggle',name:t.dataset.n,disabled:t.dataset.d=='1'});
  if(a=='m_del'){if(confirm('Удалить модель из списка?'))act({action:'model_delete',name:t.dataset.n});return}
+ if(a=='m_test_prov'){const p=v('#testProv');if(!p)return alert('Выберите провайдер');act({action:'models_test_provider',provider:p});return}
  if(a=='m_seed'){if(confirm('Записать актуальный список моделей из app.py в models.json и хранилище?'))act({action:'models_seed_default'});return}
  if(a=='m_reset'){if(confirm('Вернуть список моделей из файла models.json?'))act({action:'models_reset'});return}
 });
