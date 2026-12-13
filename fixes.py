@@ -34,7 +34,7 @@ CODE_PREF = [
     "GLM Flash",
 ]
 
-# Нерабочие / недоступные модели (исключаются в fixes.py)
+# Нерабочие / недоступные модели (удаляются и исключаются в fixes.py)
 DEAD_MODELS = {
     "nemotron 3 ultra · openrouter",
     "nvidia/nemotron-3-ultra:free",
@@ -94,6 +94,60 @@ def is_blocked_model(m):
     name = str(m.get("name") or "").strip().lower()
     mid = str(m.get("id") or "").strip().lower()
     return name in DEAD_MODELS or mid in DEAD_MODELS
+
+
+def _is_blocked_name(val):
+    return str(val or "").strip().lower() in DEAD_MODELS
+
+
+def _prune_models(app, admin=None):
+    changed = False
+    for attr in ("MODELS", "models"):
+        cur = getattr(app, attr, None)
+        if isinstance(cur, list):
+            filtered = [x for x in cur if not is_blocked_model(x) and not _is_blocked_name(x)]
+            if len(filtered) != len(cur):
+                setattr(app, attr, filtered)
+                changed = True
+
+    if isinstance(getattr(app, "DEAD", None), dict):
+        for k in [k for k in app.DEAD if _is_blocked_name(k)]:
+            app.DEAD.pop(k, None)
+
+    if admin is not None:
+        lock = getattr(admin, "LOCK", None)
+        ctx = lock if lock is not None else threading.Lock()
+        with ctx:
+            for attr in ("MODELS", "models"):
+                cur = getattr(admin, attr, None)
+                if isinstance(cur, list):
+                    filtered = [x for x in cur if not is_blocked_model(x) and not _is_blocked_name(x)]
+                    if len(filtered) != len(cur):
+                        setattr(admin, attr, filtered)
+                        changed = True
+                elif isinstance(cur, dict):
+                    keys = [k for k, v in cur.items() if _is_blocked_name(k) or is_blocked_model(v)]
+                    for k in keys:
+                        cur.pop(k, None)
+                        changed = True
+            stats = getattr(admin, "STATS", None)
+            if isinstance(stats, dict):
+                for sub_key in ("models", "per_model", "model_stats"):
+                    sub = stats.get(sub_key)
+                    if isinstance(sub, dict):
+                        for k in [k for k in sub if _is_blocked_name(k)]:
+                            sub.pop(k, None)
+                            changed = True
+                    elif isinstance(sub, list):
+                        new_sub = [x for x in sub if not is_blocked_model(x) and not _is_blocked_name(x)]
+                        if len(new_sub) != len(sub):
+                            stats[sub_key] = new_sub
+                            changed = True
+        if changed and hasattr(admin, "_save"):
+            try:
+                admin._save()
+            except Exception:
+                pass
 
 
 # ---------- распознавание запросов ----------
@@ -784,6 +838,27 @@ def apply(app, admin=None):
     app.classify_local = classify_local
     app.has_profanity = has_profanity
 
+    if hasattr(app, "load") and callable(app.load):
+        orig_load = app.load
+
+        def load_filtered():
+            res = orig_load()
+            if isinstance(res, list):
+                return [x for x in res if not is_blocked_model(x)]
+            return res
+        app.load = load_filtered
+
+    if hasattr(app, "save") and callable(app.save):
+        orig_save = app.save
+
+        def save_filtered(models, *a, **kw):
+            if isinstance(models, list):
+                models = [x for x in models if not is_blocked_model(x)]
+            return orig_save(models, *a, **kw)
+        app.save = save_filtered
+
+    _prune_models(app, admin)
+
     orig_with_now = app.with_now
     app.with_now = lambda system, lang="ru", user_name="": orig_with_now(system, lang, user_name) + "\n" + STYLE + "\n" + FILE_RULE
     orig_now_context = app.now_context
@@ -823,6 +898,8 @@ def apply(app, admin=None):
         orig_rec = admin._rec_model
 
         def rec(name, ok=None, status=None, switched=False):
+            if _is_blocked_name(name):
+                return
             if ok is True and status == "OK (резерв)":
                 return orig_rec(name, ok=None, status=status, switched=False)
             return orig_rec(name, ok=ok, status=status, switched=switched)
@@ -940,16 +1017,18 @@ def apply(app, admin=None):
         orig_act = admin.act
 
         def act(d):
-            if d.get("action") == "models_test":
+            res = orig_act(d) if not (isinstance(d, dict) and d.get("action") == "models_test") else {"ok": True}
+            if isinstance(d, dict) and d.get("action") == "models_test":
                 if not TEST["running"]:
                     threading.Thread(target=_test_all, args=(app,), daemon=True).start()
-                return {"ok": True}
-            return orig_act(d)
+            _prune_models(app, admin)
+            return res
         admin.act = act
 
         orig_snapshot = admin.snapshot
 
         def snapshot():
+            _prune_models(app, admin)
             s = orig_snapshot()
             s["overview"].update(today=used_today(), limit_user=USER_LIMIT, testing=TEST["running"],
                                  test_done=TEST["done"], test_total=TEST["total"])
