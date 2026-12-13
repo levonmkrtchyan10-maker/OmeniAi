@@ -2,17 +2,9 @@
 
 Подключается из main.py:  admin.install(app); fixes.apply(app, admin)
 Ничего в app.py и admin.py править не нужно.
-
-Что внутри
-  * точное распознавание «нарисуй» и «командных» задач; мат-фильтр по целым словам (сервер и страница)
-  * стиль ответов (всегда «вы», имя редко, без домыслов о стране) и правило выдачи готовых файлов
-  * командный совет моделей для больших задач (игры, симуляторы, проекты, сравнения)
-  * фото: Gemini, запасной вариант через OpenRouter
-  * офлайн-память вопросов («Запомни для офлайна: ...»), поиск по чатам, экспорт, голосовой ввод
-  * карточки «Скачать» для файлов, умная загрузка картинок («Повторить»), плавная печать
-  * лимиты и защита: длина запроса, размер тела, дневной лимит, очистка памяти
-  * админка (admin.py): «Проверить все модели», «запросов сегодня», точная статистика
 """
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 import json
 import os
 import random
@@ -21,8 +13,6 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 
 USER_LIMIT = int(os.environ.get("USER_DAILY_LIMIT", "100"))
 GLOBAL_LIMIT = int(os.environ.get("GLOBAL_DAILY_LIMIT", "0"))      # 0 = выключено
@@ -130,6 +120,7 @@ FILE_RULE = (
     "```file:имя_файла.расширение\n<полное содержимое>\n```\n"
     "Рядом коротко опиши ключевые решения."
 )
+
 
 # ---------- квоты ----------
 def _today():
@@ -418,20 +409,17 @@ def _re_sub(text, pattern, repl, label, flags=0):
 
 
 def patch_page(page):
-    # старый мат-фильтр страницы убираем: новый определён в FIXJS
     a, b = page.find("const BAD_RE="), page.find("function cleanTex(s){")
     if a != -1 and b > a:
         page = page[:a] + page[b:]
     else:
         print("[fixes] не найдено место для правки: старый мат-фильтр", flush=True)
-    # md(): код (включая блоки file:) не портится удалением фигурных скобок
     a, b = page.find("function md(s){"), page.find("const CENTER_LOGO_HTML=")
     if a != -1 and b > a:
         page = page[:a] + NEWMD + page[b:]
     else:
         print("[fixes] не найдено место для правки: md", flush=True)
     page = _re_sub(page, r"const col=n=>[^\n]*\n", lambda m: "const col=n=>modelColor(n);\n", "цвета")
-    # картинки: умная загрузка и «Повторить»
     a = page.find("if(m.images&&m.images.length)h+=")
     b = page.find("</div>`;", a) if a != -1 else -1
     if a != -1 and b != -1:
@@ -443,15 +431,11 @@ def patch_page(page):
                 "if(b=t.closest('[data-retry]')){retryImg(b.dataset.retry);return}\n"
                 " if(b=t.closest('[data-dl]')){downloadGenFile(b.dataset.dl);return}\n"
                 " if(b=t.closest('[data-c]'))", "обработчики кликов")
-    # «Пожаловаться» не нужна под системными сообщениями
     page = _sub(page, "<button data-rp=\"${i}\">${rt('btn')}</button>",
                 "${SYS_RE.test(m.text||'')?'':'<button data-rp=\"'+i+'\">'+rt('btn')+'</button>'}", "кнопка жалобы")
-    # карточки «Скачать» для файлов
     page = _sub(page, "${md(partText)}</div>", "${md(partText)}</div>${!isTyping?renderFilesBar(i,full):''}", "карточки файлов")
-    # плавная печать без перерисовки всего чата
     page = _re_sub(page, r"(msg\.shown=Math\.min\(full\.length,\(msg\.shown\|\|0\)\+step\);\s*)render\(\);",
                    lambda m: m.group(1) + "tickType(msg);", "печать ответа")
-    # фото: уменьшение на телефоне и отправка модели
     page = _sub(page, "let thumb='',textContent='';", "let thumb='',textContent='',imgData=null;", "handleFiles 1")
     page = _sub(page, "try{thumb=await readFileAsDataUrl(f)}catch(e){}",
                 "try{imgData=await shrinkImage(f);thumb=imgData.thumb}catch(e){imgData=null}", "handleFiles 2")
@@ -460,7 +444,6 @@ def patch_page(page):
     page = _sub(page, "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
                 "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
                 "atts.forEach(x=>{delete ATT_DATA[x.id]});", "apiAtts")
-    # поиск по чатам и управление чатом
     page = _sub(page, '<div id="hl" class="hist-list"></div>',
                 '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
                 '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
@@ -471,12 +454,10 @@ def patch_page(page):
     page = _sub(page, "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
                 "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
                 "фильтр поиска")
-    # офлайн: поиск по памяти и истории
     page = _sub(page,
                 "const a=memo()[nk(task)];\n const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';",
                 "const a=memo()[nk(task)]||searchOfflineAnswer(task);\n const txt=a?(a.includes('офлайн-памяти')||a.includes('истории чатов')?a:a+NOTE):'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете (или напишите «Запомни для офлайна: ...»), и потом он будет отвечать без сети.';",
                 "офлайн-поиск")
-    # автосохранение в офлайн-память только для запросов «запомни для офлайна»
     page = _sub(page,
                 "if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text))remember(effectiveTask,m.text);",
                 "if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text))remember(effectiveTask,m.text);"
@@ -639,14 +620,14 @@ def _select_team_models(app, names, cap):
     return [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)][:cap]
 
 
-def _team_council(app, job, task, history, names, editor, lang, attachments, user_name):
+def _team_council(app, job, task, history, names, editor, rounds=1, lang="ru", attachments=None, user_name=""):
     code = app.norm_lang(lang)
     lang_name = app.LANG_CONFIG[code]["lang_name"]
     ev = job["events"]
     cap = max(2, TEAM_COUNCIL_MAX)
     models = _select_team_models(app, names, cap)
     job["names"] = [m["name"] for m in models]
-    base = app.mkbase(history, task, code, attachments, user_name)
+    base = app.mkbase(history, task, code, attachments or [], user_name)
     roles = ["Архитектура, логика и структура решения",
              "Практическая реализация, интерфейс и код",
              "Баланс, риски, крайние случаи и проверка на ошибки",
@@ -707,16 +688,22 @@ def _test_all(app):
                 _stat(app, m["name"], True, "OK (тест)")
             except app.Soft as e:
                 cd = getattr(e, "cooldown", None) or app.DEAD_FOR
-                app.DEAD[m["name"]] = time.time() + max(0, cd - app.DEAD_FOR)
+                app.DEAD[m["name"]] = time.time() + max(cd, 60)
                 _stat(app, m["name"], False, str(e)[:100] or "пауза/лимит")
             except (KeyError, IndexError):
-                pass            # модель ответила без текста: ключ и id рабочие
+                _stat(app, m["name"], True, "OK (тест)")
             except Exception as ex:
-                app.DEAD[m["name"]] = time.time()
-                _stat(app, m["name"], False, str(ex)[:100])
+                msg = str(ex)[:120]
+                if "not a valid model id" in msg.lower() or "404" in msg:
+                    app.DEAD[m["name"]] = time.time() + 3600
+                else:
+                    app.DEAD[m["name"]] = time.time() + max(getattr(app, "DEAD_FOR", 100), 100)
+                _stat(app, m["name"], False, msg)
             finally:
                 TEST["done"] += 1
-        with ThreadPoolExecutor(6) as ex:
+                time.sleep(0.25)
+
+        with ThreadPoolExecutor(3) as ex:
             list(ex.map(one, ms))
     finally:
         TEST["running"] = False
@@ -742,7 +729,6 @@ def apply(app, admin=None):
     app.now_context = lambda lang="ru", user_name="": orig_now_context(lang, user_name).replace(
         "Обращайся к нему по имени естественно.", "Используй имя редко.")
 
-    # для запросов про код сначала берём «кодерские» модели (профиль хранится в своём потоке)
     orig_pick = app.pick_live
 
     def pick_live(models, prefs):
@@ -752,7 +738,6 @@ def apply(app, admin=None):
         return orig_pick(models, prefs)
     app.pick_live = pick_live
 
-    # модель на паузе не вызываем первой: берём живую из запасных
     orig_safe = app.safe
 
     def safe(m, *a, **kw):
@@ -763,7 +748,6 @@ def apply(app, admin=None):
         return orig_safe(m, *a, **kw)
     app.safe = safe
 
-    # у Pollinations каждая картинка со своим seed (повтор даёт новую)
     orig_gen = app.gen_image
 
     def gen_image(m, prompt):
@@ -773,7 +757,6 @@ def apply(app, admin=None):
         return u
     app.gen_image = gen_image
 
-    # статистика админки: резервная модель считалась дважды
     if admin is not None and hasattr(admin, "_rec_model"):
         orig_rec = admin._rec_model
 
@@ -783,7 +766,6 @@ def apply(app, admin=None):
             return orig_rec(name, ok=ok, status=status, switched=switched)
         admin._rec_model = rec
 
-    # запуск задачи
     orig_run = app.run
 
     def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None, user_name=""):
@@ -799,7 +781,10 @@ def apply(app, admin=None):
         elif mode in ("auto", "fast", None, "") and not IMG_RE.search((task or "").lower()) and is_team_task(task):
             own = "team"
         if not own:
-            return orig_run(job, task, history, names, editor, rounds, mode, fast, lang, attachments, user_name)
+            try:
+                return orig_run(job, task, history, names, editor, rounds, mode, fast, lang, attachments, user_name)
+            finally:
+                _tl.profile = "fast"
         if admin is not None:
             _count(admin)
         try:
@@ -810,14 +795,14 @@ def apply(app, admin=None):
             elif own == "vision":
                 job["final"] = _vision_answer(app, admin, job, task, history, atts, code, uname)
             else:
-                _team_council(app, job, task, history, list(names or []), editor, lang, atts, uname)
+                _team_council(app, job, task, history, list(names or []), editor, rounds, lang, atts, uname)
         except Exception as e:
             job["final"] = "Ошибка: %s" % str(e)[:200]
         finally:
+            _tl.profile = "fast"
             job["done"] = True
     app.run = run
 
-    # защита входящих запросов
     orig_get, orig_post = app.H.do_GET, app.H.do_POST
 
     def do_get(self):
@@ -889,7 +874,6 @@ def apply(app, admin=None):
             _clean_jobs(app)
     threading.Thread(target=cleaner, daemon=True).start()
 
-    # админка (admin.py): проверка моделей, счётчик за сегодня
     if admin is not None:
         orig_act = admin.act
 
