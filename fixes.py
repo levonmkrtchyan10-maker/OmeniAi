@@ -34,14 +34,21 @@ CODE_PREF = [
     "GLM Flash",
 ]
 
-# Нерабочие / недоступные модели (удаляются и исключаются в fixes.py)
+# Нерабочие / недоступные модели (исключаются и вычищаются в fixes.py)
 DEAD_MODELS = {
+    "muse spark open · groq",
+    "muse spark open",
+    "meta-models/muse-spark-open",
+    "gemma 4 31b · openrouter",
+    "google/gemma-4-31b-it:free",
+    "gemma 4 12b · openrouter",
+    "google/gemma-4-12b-it:free",
+    "gemma 4 26b a4b · openrouter",
+    "google/gemma-4-26b-a4b-it:free",
     "nemotron 3 ultra · openrouter",
     "nvidia/nemotron-3-ultra:free",
     "muse ember 1.1 · openrouter",
     "meta/muse-ember-1.1:free",
-    "gemma 4 26b a4b · openrouter",
-    "google/gemma-4-26b-a4b-it:free",
     "gpt-oss 120b · openrouter",
     "openai/gpt-oss-120b:free",
     "qwen3 next 80b · openrouter",
@@ -100,14 +107,27 @@ def _is_blocked_name(val):
     return str(val or "").strip().lower() in DEAD_MODELS
 
 
+def _clean_container(obj):
+    changed = False
+    if isinstance(obj, list):
+        filtered = [x for x in obj if not is_blocked_model(x) and not _is_blocked_name(x)]
+        if len(filtered) != len(obj):
+            obj[:] = filtered
+            changed = True
+    elif isinstance(obj, dict):
+        keys = [k for k, v in obj.items() if _is_blocked_name(k) or is_blocked_model(v)]
+        for k in keys:
+            obj.pop(k, None)
+            changed = True
+    return changed
+
+
 def _prune_models(app, admin=None):
     changed = False
-    for attr in ("MODELS", "models"):
+    for attr in ("MODELS", "models", "ITEMS", "DATA", "CACHE"):
         cur = getattr(app, attr, None)
-        if isinstance(cur, list):
-            filtered = [x for x in cur if not is_blocked_model(x) and not _is_blocked_name(x)]
-            if len(filtered) != len(cur):
-                setattr(app, attr, filtered)
+        if isinstance(cur, (list, dict)):
+            if _clean_container(cur):
                 changed = True
 
     if isinstance(getattr(app, "DEAD", None), dict):
@@ -118,30 +138,17 @@ def _prune_models(app, admin=None):
         lock = getattr(admin, "LOCK", None)
         ctx = lock if lock is not None else threading.Lock()
         with ctx:
-            for attr in ("MODELS", "models"):
+            for attr in ("MODELS", "models", "ITEMS", "DATA", "CACHE", "PROVIDER_MODELS"):
                 cur = getattr(admin, attr, None)
-                if isinstance(cur, list):
-                    filtered = [x for x in cur if not is_blocked_model(x) and not _is_blocked_name(x)]
-                    if len(filtered) != len(cur):
-                        setattr(admin, attr, filtered)
-                        changed = True
-                elif isinstance(cur, dict):
-                    keys = [k for k, v in cur.items() if _is_blocked_name(k) or is_blocked_model(v)]
-                    for k in keys:
-                        cur.pop(k, None)
+                if isinstance(cur, (list, dict)):
+                    if _clean_container(cur):
                         changed = True
             stats = getattr(admin, "STATS", None)
             if isinstance(stats, dict):
                 for sub_key in ("models", "per_model", "model_stats"):
                     sub = stats.get(sub_key)
-                    if isinstance(sub, dict):
-                        for k in [k for k in sub if _is_blocked_name(k)]:
-                            sub.pop(k, None)
-                            changed = True
-                    elif isinstance(sub, list):
-                        new_sub = [x for x in sub if not is_blocked_model(x) and not _is_blocked_name(x)]
-                        if len(new_sub) != len(sub):
-                            stats[sub_key] = new_sub
+                    if isinstance(sub, (list, dict)):
+                        if _clean_container(sub):
                             changed = True
         if changed and hasattr(admin, "_save"):
             try:
