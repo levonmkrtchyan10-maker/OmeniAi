@@ -28,14 +28,73 @@ _tl = threading.local()
 TEAM_PREF = [
     "Gemini 3.5 Flash-Lite",
     "GLM Flash",
-    "GPT-OSS 120B · Groq",
 ]
 CODE_PREF = [
     "Gemini 3.5 Flash-Lite",
     "GLM Flash",
-    "GPT-OSS 120B · Groq",
 ]
+
+# Нерабочие / недоступные модели (исключаются в fixes.py)
+DEAD_MODELS = {
+    "nemotron 3 ultra · openrouter",
+    "nvidia/nemotron-3-ultra:free",
+    "muse ember 1.1 · openrouter",
+    "meta/muse-ember-1.1:free",
+    "gemma 4 26b a4b · openrouter",
+    "google/gemma-4-26b-a4b-it:free",
+    "gpt-oss 120b · openrouter",
+    "openai/gpt-oss-120b:free",
+    "qwen3 next 80b · openrouter",
+    "qwen/qwen3-next-80b-a3b-instruct:free",
+    "llama 3.3 70b · openrouter",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "deepseek r1 · openrouter",
+    "deepseek/deepseek-r1:free",
+    "deepseek v3 · openrouter",
+    "deepseek/deepseek-chat-v3-0324:free",
+    "qwen3 235b a22b · openrouter",
+    "qwen/qwen3-235b-a22b:free",
+    "llama 4 maverick · openrouter",
+    "meta-llama/llama-4-maverick:free",
+    "mistral nemo · openrouter",
+    "mistralai/mistral-nemo:free",
+    "glm-4.5 air · openrouter",
+    "z-ai/glm-4.5-air:free",
+    "kimi k2 · openrouter",
+    "moonshotai/kimi-k2:free",
+    "gemma 3 27b · openrouter",
+    "google/gemma-3-27b-it:free",
+    "phi-4 reasoning · openrouter",
+    "microsoft/phi-4-reasoning:free",
+    "hermes 3 70b · openrouter",
+    "nousresearch/hermes-3-llama-3.1-70b:free",
+    "qwen3 coder · openrouter",
+    "qwen/qwen3-coder:free",
+    "mistral small",
+    "mistral-small-latest",
+    "mistral medium",
+    "mistral-medium-latest",
+    "codestral",
+    "codestral-latest",
+    "llama 4 scout · groq",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "deepseek distill 70b · groq",
+    "deepseek-r1-distill-llama-70b",
+    "kimi k2 instruct · groq",
+    "moonshotai/kimi-k2-instruct",
+    "glm-4.6",
+}
+
 PROFANITY_MSG = "Сообщение или имя содержат недопустимую лексику. Пожалуйста, переформулируйте без мата."
+
+
+def is_blocked_model(m):
+    if not isinstance(m, dict):
+        return False
+    name = str(m.get("name") or "").strip().lower()
+    mid = str(m.get("id") or "").strip().lower()
+    return name in DEAD_MODELS or mid in DEAD_MODELS
+
 
 # ---------- распознавание запросов ----------
 IMG_RE = re.compile(
@@ -531,7 +590,7 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
     base_prompt = app.mkbase(history, task, code, atts, uname)
     last = "нет ответа"
     gem_models = [m for m in app.load() if m.get("provider") == "gemini" and m.get("kind", "text") == "text"
-                  and app.has_key(m) and not app.is_dead(m)]
+                  and not is_blocked_model(m) and app.has_key(m) and not app.is_dead(m)]
     if gem_models:
         parts = [{"text": base_prompt}] + [
             {"inlineData": {"mimeType": a.get("mime") or "image/jpeg", "data": a["data"]}} for a in pics]
@@ -564,7 +623,7 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
     or_key = os.environ.get(app.KEYS.get("openrouter", ""), "")
     if or_key and not app.is_cancelled(job):
         cands = [m for m in app.load() if m.get("provider") == "openrouter" and m.get("kind", "text") == "text"
-                 and app.has_key(m) and not app.is_dead(m)
+                 and not is_blocked_model(m) and app.has_key(m) and not app.is_dead(m)
                  and any(w in m["id"].lower() for w in ("vl", "vision", "gemma"))]
         if not cands:
             cands = [{"name": "OpenRouter Vision", "provider": "openrouter", "id": "openrouter/free", "kind": "text"}]
@@ -600,7 +659,7 @@ def _memorize_answer(app, admin, job, task, history, atts, code, uname):
               "Не используй таблицы и вступления: только блоки «Вопрос: ...» и «Ответ: ...».")
     if any(a.get("kind") == "image" and a.get("data") for a in atts):
         return _vision_answer(app, admin, job, system + "\n\nЗапрос пользователя:\n" + task, history, atts, code, uname)
-    keyed = [m for m in app.load() if app.has_key(m) and m.get("kind", "text") == "text"]
+    keyed = [m for m in app.load() if not is_blocked_model(m) and app.has_key(m) and m.get("kind", "text") == "text"]
     if not keyed:
         return "Не подключено ни одной модели."
     ed = app.pick_live(keyed, getattr(app, "EDITOR_PREF", []))
@@ -610,7 +669,7 @@ def _memorize_answer(app, admin, job, task, history, atts, code, uname):
 
 # ---------- сплочённый совет нескольких моделей ----------
 def _select_team_models(app, names, cap):
-    live = [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m) and not app.is_dead(m)]
+    live = [m for m in app.load() if m.get("kind", "text") == "text" and not is_blocked_model(m) and app.has_key(m) and not app.is_dead(m)]
     if names:
         named = [m for m in live if m["name"] in names]
         if named:
@@ -619,7 +678,7 @@ def _select_team_models(app, names, cap):
     ordered = sorted(live, key=lambda m: (0 if m["name"] in rank else 1, rank.get(m["name"], 999)))
     if ordered:
         return ordered[:cap]
-    return [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)][:cap]
+    return [m for m in app.load() if m.get("kind", "text") == "text" and not is_blocked_model(m) and app.has_key(m)][:cap]
 
 
 def _team_council(app, job, task, history, names, editor, rounds=1, lang="ru", attachments=None, user_name=""):
@@ -659,7 +718,7 @@ def _team_council(app, job, task, history, names, editor, rounds=1, lang="ru", a
     if app.is_cancelled(job):
         job["final"] = "Запрос отменён."
         return
-    all_live = [m for m in app.load() if app.has_key(m) and m.get("kind", "text") == "text" and not app.is_dead(m)]
+    all_live = [m for m in app.load() if m.get("kind", "text") == "text" and not is_blocked_model(m) and app.has_key(m) and not app.is_dead(m)]
     ed = next((m for m in all_live if m["name"] == editor), None) or app.pick_live(all_live, app.EDITOR_PREF)
     if not answers:
         job["final"] = "Сейчас лимиты моделей временно исчерпаны. Подождите 1–2 минуты и повторите вопрос."
@@ -681,7 +740,7 @@ def _team_council(app, job, task, history, names, editor, rounds=1, lang="ru", a
 def _test_all(app):
     TEST.update(running=True, done=0, total=0)
     try:
-        ms = [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)]
+        ms = [m for m in app.load() if m.get("kind", "text") == "text" and not is_blocked_model(m) and app.has_key(m)]
         TEST["total"] = len(ms)
 
         def one(m):
@@ -734,16 +793,18 @@ def apply(app, admin=None):
     orig_pick = app.pick_live
 
     def pick_live(models, prefs):
+        filtered = [m for m in models if not is_blocked_model(m)]
+        use_models = filtered or models
         if getattr(_tl, "profile", "fast") == "code":
             prefs = CODE_PREF + list(prefs)
-        return orig_pick(models, prefs)
+        return orig_pick(use_models, prefs)
     app.pick_live = pick_live
 
     orig_safe = app.safe
 
     def safe(m, *a, **kw):
-        if app.is_dead(m) and kw.get("allow_fallback", True):
-            alt = app.fallbacks(m)
+        if (is_blocked_model(m) or app.is_dead(m)) and kw.get("allow_fallback", True):
+            alt = [x for x in app.fallbacks(m) if not is_blocked_model(x)]
             if alt:
                 m = alt[0]
         return orig_safe(m, *a, **kw)
