@@ -1,10 +1,18 @@
-"""fixes.py: исправления и улучшения Syntrating поверх вашего app.py и admin.py.
+"""fixes.py: исправления и улучшения Syntrating поверх app.py и admin.py.
 
 Подключается из main.py:  admin.install(app); fixes.apply(app, admin)
 Ничего в app.py и admin.py править не нужно.
+
+Что внутри
+  * точное распознавание «нарисуй» и «командных» задач; мат-фильтр по целым словам (сервер и страница)
+  * стиль ответов (всегда «вы», имя редко, без домыслов о стране) и правило выдачи готовых файлов
+  * командный совет моделей для больших задач (игры, симуляторы, проекты, сравнения)
+  * фото: Gemini, запасной вариант через OpenRouter
+  * офлайн-память вопросов («Запомни для офлайна: ...»), поиск по чатам, экспорт, голосовой ввод
+  * карточки «Скачать» для файлов, умная загрузка картинок («Повторить»), плавная печать
+  * лимиты и защита: длина запроса, размер тела, дневной лимит, очистка памяти
+  * админка (admin.py): «Проверить все модели», «запросов сегодня», точная статистика
 """
-from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 import json
 import os
 import random
@@ -13,17 +21,19 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 
 USER_LIMIT = int(os.environ.get("USER_DAILY_LIMIT", "100"))
-GLOBAL_LIMIT = int(os.environ.get("GLOBAL_DAILY_LIMIT", "0"))  # 0 = выключено
-TEAM_COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "4"))
-MANUAL_PAUSED = set()
-MANUAL_PAUSED_LOCK = threading.Lock()
+GLOBAL_LIMIT = int(os.environ.get("GLOBAL_DAILY_LIMIT", "0"))      # 0 = выключено
+TEAM_COUNCIL_MAX = int(os.environ.get("COUNCIL_MAX", "4"))         # сколько моделей в командном совете
+HIDE_USERS_TAB = True                                              # скрыть вкладку «Пользователи» в админке
 MAX_TASK = 4000
 MAX_BODY = 3500000
 USAGE = {"day": "", "total": 0, "ips": {}}
 USAGE_LOCK = threading.Lock()
-TEST = {"running": False, "done": 0, "total": 0, "provider": ""}
+TEST = {"running": False, "done": 0, "total": 0}
+_tl = threading.local()          # профиль запроса (код/текст) только для своего потока: без гонок между пользователями
 
 TEAM_PREF = [
     "Gemini 3.5 Flash-Lite",
@@ -32,8 +42,9 @@ TEAM_PREF = [
     "GPT-OSS 120B · Groq",
     "Qwen3 235B A22B · OpenRouter",
 ]
+PROFANITY_MSG = "Сообщение или имя содержат недопустимую лексику. Пожалуйста, переформулируйте без мата."
 
-# ---------- распознавание просьбы нарисовать, офлайн-запоминания и профиля ----------
+# ---------- распознавание запросов ----------
 IMG_RE = re.compile(
     r"\bнарису\w*"
     r"|\b(?:сгенерируй\w*|создай\w*|сделай\w*)\s+(?:\w+\s+){0,2}(?:картинк|изображени|фото|иллюстраци|логотип|аватар)\w*"
@@ -41,79 +52,52 @@ IMG_RE = re.compile(
     r"|\bgenerate\s+(?:an?\s+)?(?:image|picture|photo|logo)\b|նկարիր",
     re.I,
 )
+_CREATE = r"(?:напиши|создай|сделай|разработай|придумай|сгенерируй|запрограммируй|построй|реализуй)\w*"
+_THING = (r"(?:игр\w*|симулятор\w*|приложени\w*|сайт\w*|веб-?страниц\w*|скрипт\w*|бот\w*|программ\w*"
+          r"|проект\w*|калькулятор\w*|игрушк\w*)")
+TEAMWORK_RE = re.compile(
+    r"\b" + _CREATE + r"\b[^.\n]{0,60}\b" + _THING + r"\b|\b(?:сравни|проанализируй|оптимизируй|спроектируй)\w*",
+    re.I,
+)
 MEMORIZE_RE = re.compile(
-    r"(?:запомн\w*|сохран\w*|выуч\w*|подготов\w*).*(?:офлайн|оффлайн|без\s+интернет|без\s+сет|контрольн|экзамен|шпаргалк)"
-    r"|^(?:запомни|сохрани)\s+(?:все\s+)?(?:вопросы|темы|билеты|ответы|материал)",
-    re.I | re.S,
+    r"(?:запомн\w*|сохран\w*|выуч\w*)[^.\n]{0,80}(?:офлайн|оффлайн|без\s+интернет|без\s+сет)"
+    r"|подготов\w*[^.\n]{0,60}(?:офлайн|оффлайн|шпаргалк)"
+    r"|^\s*(?:запомни|сохрани)\s+(?:все\s+)?(?:вопросы|темы|билеты|ответы|материал)",
+    re.I,
 )
 CODE_RE = re.compile(
-    r"\b(?:код|python|javascript|typescript|html|css|sql|react|node|api|баг|ошибк\w*|скрипт|функци\w*|class |def |SELECT )\b",
+    r"\b(?:код|python|javascript|typescript|html|css|sql|react|node|api|баг|ошибк\w*|скрипт|функци\w*)\b",
     re.I,
 )
 COMPLEX = (
-    "напиши код",
-    "код ",
-    "python",
-    "javascript",
-    "html",
-    "sql",
-    "архитектур",
-    "сравни",
-    "разбери",
-    "почему ",
-    "как сделать",
-    "пошагов",
-    "план ",
-    "проанализируй",
-    "оптимизируй",
-    "исправь ошибку",
-    "симулятор",
-    "игру",
-    "игра ",
-    "мини-игр",
-    "проект",
-    "write code",
-    "explain ",
-    "compare ",
-    "plan ",
-)
-TEAMWORK_RE = re.compile(
-    r"\b(?:симулятор|игру|игра|мини-игр\w*|архитектур\w*|проект\w*|спроецируй\w*|разработ\w*|сравни\w*|проанализируй\w*|оптимизируй\w*)\b",
-    re.I,
+    "напиши код", "код ", "python", "javascript", "html", "sql", "архитектур", "сравни", "разбери",
+    "почему ", "как сделать", "пошагов", "план ", "проанализируй", "оптимизируй", "исправь ошибку",
+    "write code", "explain ", "compare ", "plan ",
 )
 
 
 def classify_local(task, has_attachments=False):
-  s = (task or "").strip()
-  low = s.lower()
-  if IMG_RE.search(low):
-    return "image"
-  if has_attachments or len(s) > 120 or "\n" in s or any(w in low for w in COMPLEX):
-    return "council"
-  return "fast"
+    s = (task or "").strip()
+    low = s.lower()
+    if IMG_RE.search(low):
+        return "image"
+    if has_attachments or len(s) > 120 or "\n" in s or any(w in low for w in COMPLEX):
+        return "council"
+    return "fast"
 
 
 def classify_profile(task, has_attachments=False):
-  s = (task or "").strip()
-  if IMG_RE.search(s):
-    return "image"
-  if CODE_RE.search(s):
-    return "code"
-  if (
-      has_attachments
-      or len(s) > 120
-      or "\n" in s
-      or any(w in s.lower() for w in COMPLEX)
-  ):
-    return "council"
-  return "fast"
+    s = (task or "").strip()
+    if IMG_RE.search(s.lower()):
+        return "image"
+    if CODE_RE.search(s):
+        return "code"
+    return "council" if (has_attachments or len(s) > 120 or "\n" in s) else "fast"
 
 
-def is_team_task(task, has_attachments=False):
-  s = (task or "").strip()
-  return bool(
-      has_attachments or len(s) > 140 or "\n" in s or TEAMWORK_RE.search(s)
-  )
+def is_team_task(task):
+    s = (task or "").strip()
+    return bool(len(s) > 300 or TEAMWORK_RE.search(s))
 
 
 # ---------- мат-фильтр по целым словам ----------
@@ -124,12 +108,10 @@ BAD_WORD = re.compile(
 
 
 def has_profanity(text):
-  cleaned = re.sub(r"[^a-zа-яё0-9\s]+", " ", (text or "").lower())
-  squeezed = re.sub(r"(.)\1{2,}", r"\1\1", cleaned)
-  words = re.findall(r"[a-zа-яё0-9]+", cleaned) + re.findall(
-      r"[a-zа-яё0-9]+", squeezed
-  )
-  return any(BAD_WORD.match(w) for w in words)
+    cleaned = re.sub(r"[^a-zа-яё0-9\s]+", " ", (text or "").lower())
+    squeezed = re.sub(r"(.)\1{2,}", r"\1\1", cleaned)
+    words = re.findall(r"[a-zа-яё0-9]+", cleaned) + re.findall(r"[a-zа-яё0-9]+", squeezed)
+    return any(BAD_WORD.match(w) for w in words)
 
 
 # ---------- стиль ответов и правила выдачи файлов ----------
@@ -142,60 +124,62 @@ STYLE = (
     "Для вопросов о деньгах, здоровье и праве добавь одну короткую фразу, что это общая информация, "
     "а не консультация специалиста."
 )
-
 FILE_RULE = (
-    "Когда пользователь просит создать готовый файл, игру, симулятор, веб-страницу, скрипт, таблицу, конфиг или "
-    "документ для запуска/скачивания, всегда отдавай полный рабочий файл целиком (без обрывов и «допишите сами») "
-    "в блоке вида:\n"
-    "```file:имя_файла.расширение\n"
-    "<полное содержимое файла>\n"
-    "```\n"
-    "Например: ```file:game.html``` или ```file:script.py```. Рядом коротко и по делу опиши ключевые решения."
+    "Если пользователь просит готовый файл, игру, симулятор, веб-страницу, скрипт, таблицу или документ, "
+    "отдай полный рабочий файл целиком, без обрывов и «допишите сами», в блоке:\n"
+    "```file:имя_файла.расширение\n<полное содержимое>\n```\n"
+    "Рядом коротко опиши ключевые решения."
 )
-
-TEAM_RULE = (
-    "Работайте сплочённой командой специалистов над единым решением без противоречий и повторов: "
-    "один участник продумывает архитектуру и логику, другой — интерфейс и практическую реализацию, "
-    "третий — баланс, крайние случаи и проверку на ошибки. Соберите всё в цельный, завершённый результат."
-)
-
 
 # ---------- квоты ----------
 def _today():
-  return time.strftime("%Y-%m-%d", time.gmtime())
+    return time.strftime("%Y-%m-%d", time.gmtime())
 
 
 def quota_take(ip):
-  with USAGE_LOCK:
-    if USAGE["day"] != _today():
-      USAGE.update(day=_today(), total=0, ips={})
-    if GLOBAL_LIMIT and USAGE["total"] >= GLOBAL_LIMIT:
-      return (
-          False,
-          "На сегодня общий лимит сервиса исчерпан. Он обновится завтра.",
-      )
-    n = USAGE["ips"].get(ip, 0)
-    if USER_LIMIT and n >= USER_LIMIT:
-      return (
-          False,
-          "Дневной лимит запросов (%d) исчерпан. Он обновится завтра."
-          % USER_LIMIT,
-      )
-    USAGE["ips"][ip] = n + 1
-    USAGE["total"] += 1
-  return True, ""
+    with USAGE_LOCK:
+        if USAGE["day"] != _today():
+            USAGE.update(day=_today(), total=0, ips={})
+        if GLOBAL_LIMIT and USAGE["total"] >= GLOBAL_LIMIT:
+            return False, "На сегодня общий лимит сервиса исчерпан. Он обновится завтра."
+        n = USAGE["ips"].get(ip, 0)
+        if USER_LIMIT and n >= USER_LIMIT:
+            return False, "Дневной лимит запросов (%d) исчерпан. Он обновится завтра." % USER_LIMIT
+        USAGE["ips"][ip] = n + 1
+        USAGE["total"] += 1
+    return True, ""
 
 
 def used_today():
-  with USAGE_LOCK:
-    return USAGE["total"] if USAGE["day"] == _today() else 0
+    with USAGE_LOCK:
+        return USAGE["total"] if USAGE["day"] == _today() else 0
 
 
-# ---------- JavaScript и CSS для страницы чата ----------
+# ---------- страница чата: замена md() (код с фигурными скобками больше не портится) ----------
+NEWMD = r"""function md(s){
+ const k=[],bt=String.fromCharCode(96);
+ s=esc(String(s||''));
+ const fenceRe=new RegExp(bt+bt+bt+'([^\\n]*)\\n?([\\s\\S]*?)'+bt+bt+bt,'g');
+ const codeRe=new RegExp(bt+'([^'+bt+'\\n]+)'+bt,'g');
+ s=s.replace(fenceRe,(_,info,c)=>{k.push('<pre><code>'+c+'</code></pre>');return "\u0000"+(k.length-1)+"\u0000"});
+ s=s.replace(codeRe,(_,c)=>{k.push('<code>'+c+'</code>');return "\u0000"+(k.length-1)+"\u0000"});
+ s=cleanTex(s);
+ s=s.replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
+ s=s.replace(/^#{1,3} (.+)\n?/gm,'<h4>$1</h4>').replace(/^[-*] (.+)\n?/gm,'<li>$1</li>');
+ s=s.replace(/(<li>[^\n]*?<\/li>)+/g,m=>'<ul>'+m+'</ul>');
+ return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>k[i])}
+"""
+
 FIXJS = r"""
 const PAL=['#6366f1','#0ea5e9','#14b8a6','#22a06b','#8b5cf6','#d97706','#0891b2','#7c3aed','#2563eb','#059669'];
 function modelColor(n){let h=0;for(const ch of String(n||''))h=(h*31+ch.charCodeAt(0))>>>0;return PAL[h%PAL.length]}
+const BAD_WORD=/^(?:ху[йяеёюи][a-zа-яё0-9]*|п[ие]зд[a-zа-яё0-9]*|[её]б[аоуиыеёлн][a-zа-яё0-9]*|бл[яе]ть?|бля[a-zа-яё0-9]*|муд(?:ак|ила|ло)[a-zа-яё0-9]*|пид[оае]р[a-zа-яё0-9]*|шлюх[a-zа-яё0-9]*|fuck[a-z0-9]*|shit[a-z0-9]*|bitch[a-z0-9]*|asshole[a-z0-9]*)$/;
+function hasSwear(s){
+ const clean=String(s||'').toLowerCase().replace(/[^a-zа-яё0-9\s]+/g,' ');
+ const w=clean.match(/[a-zа-яё0-9]+/g)||[],w2=clean.replace(/(.)\1{2,}/g,'$1$1').match(/[a-zа-яё0-9]+/g)||[];
+ return w.concat(w2).some(x=>BAD_WORD.test(x))}
 const SYS_RE=/^(Сообщение или имя содержат|Нельзя отправлять|Запрос отменён|Нет интернета|Не удалось связаться|Не подключено|Ошибка:|Сейчас лимиты|Дневной лимит|На сегодня общий лимит|Не удалось проанализировать|Не удалось прочитать фото|Фото сейчас)/;
+const MEM_RE=/(?:запомн|сохран|выуч)[^.\n]{0,80}(?:офлайн|оффлайн|без\s+интернет|без\s+сет)|подготов[^.\n]{0,60}(?:офлайн|оффлайн|шпаргалк)|^\s*(?:запомни|сохрани)\s+(?:все\s+)?(?:вопросы|темы|билеты|ответы|материал)/i;
 const ATT_DATA={};
 const GEN_FILES={};
 let chatSearch='';
@@ -217,10 +201,10 @@ function renderFilesBar(msgIdx,text){
   const fname=(m[1]||'file.txt').trim().replace(/[\\/:*?"<>|]+/g,'_').slice(0,80)||'file.txt';
   const key=msgIdx+'_'+idx;
   GEN_FILES[key]={name:fname,content:m[2]||''};
-  items.push(`<div class="dl-file-card"><span>📄 <b>${esc(fname)}</b></span><button type="button" data-dl="${key}">Скачать</button></div>`);
+  items.push('<div class="dl-file-card"><span>📄 <b>'+esc(fname)+'</b></span><button type="button" data-dl="'+key+'">Скачать</button></div>');
   idx++;
  }
- return items.length?`<div class="dl-files">${items.join('')}</div>`:'';
+ return items.length?'<div class="dl-files">'+items.join('')+'</div>':'';
 }
 function downloadGenFile(key){
  const f=GEN_FILES[key];
@@ -228,25 +212,21 @@ function downloadGenFile(key){
  const b=new Blob([f.content],{type:mimeForFile(f.name)});
  const u=URL.createObjectURL(b);
  const a=document.createElement('a');
- a.href=u;
- a.download=f.name;
- document.body.appendChild(a);
- a.click();
- a.remove();
+ a.href=u;a.download=f.name;document.body.appendChild(a);a.click();a.remove();
  setTimeout(()=>URL.revokeObjectURL(u),2000);
 }
 
-// --- Офлайн-база вопросов и ответов (сохраняется в localStorage) ---
+// --- офлайн-память вопросов и ответов (localStorage) ---
 function loadOfflineDeck(){
  try{const a=JSON.parse(localStorage.offlineDeck||'[]');return Array.isArray(a)?a:[]}catch(e){return[]}
-}
-function saveOfflineDeck(arr){
- try{localStorage.offlineDeck=JSON.stringify(arr.slice(-300))}catch(e){}
- updateOfflineBadge();
 }
 function updateOfflineBadge(){
  const el=document.getElementById('offDeckCnt');
  if(el)el.textContent=loadOfflineDeck().length;
+}
+function saveOfflineDeck(arr){
+ try{localStorage.offlineDeck=JSON.stringify(arr.slice(-300))}catch(e){}
+ updateOfflineBadge();
 }
 function parseAndStoreDeck(text){
  const lines=String(text||'').split(/\r?\n/);
@@ -256,8 +236,7 @@ function parseAndStoreDeck(text){
   const q=curQ.trim(),a=curA.join('\n').trim();
   if(q&&a){
    const idx=deck.findIndex(x=>x.q.toLowerCase()===q.toLowerCase());
-   if(idx>=0)deck[idx]={q,a,ts:Date.now()};
-   else deck.push({q,a,ts:Date.now()});
+   if(idx>=0)deck[idx]={q,a,ts:Date.now()};else deck.push({q,a,ts:Date.now()});
    added++;
   }
   curQ='';curA=[];
@@ -275,53 +254,46 @@ function parseAndStoreDeck(text){
  return added;
 }
 function tokenize(s){
- return String(s||'').toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu,' ').split(/\s+/).filter(w=>w.length>=2);
+ return String(s||'').toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu,' ').split(/\s+/).filter(w=>w.length>=4);
 }
 function searchOfflineAnswer(query){
  const qTokens=tokenize(query);
- const deck=loadOfflineDeck();
+ if(!qTokens.length)return '';
+ const need=qTokens.length===1?1:2;
  const scored=[];
- for(const item of deck){
-  const hay=(item.q+' '+item.a).toLowerCase();
-  const qLow=item.q.toLowerCase();
-  let score=0;
+ for(const item of loadOfflineDeck()){
+  const qLow=item.q.toLowerCase(),hay=(item.q+' '+item.a).toLowerCase();
+  let hit=0,score=0;
   for(const tok of qTokens){
-   if(qLow.includes(tok))score+=3;
-   else if(hay.includes(tok))score+=1;
+   if(qLow.includes(tok)){hit++;score+=3}else if(hay.includes(tok)){hit++;score+=1}
   }
-  if(score>0)scored.push({score,q:item.q,a:item.a});
+  if(hit>=need)scored.push({score,q:item.q,a:item.a});
  }
  scored.sort((a,b)=>b.score-a.score);
  if(scored.length){
-  const top=scored.slice(0,2);
-  return top.map(x=>`**${x.q}**\n${x.a}`).join('\n\n---\n\n')+'\n\n_(ответ из офлайн-памяти без интернета)_';
+  return scored.slice(0,2).map(x=>x.q+'\n'+x.a).join('\n\n---\n\n')+'\n\n(ответ из офлайн-памяти без интернета)';
  }
- const histHits=[];
+ const hits=[];
  for(const s of sessions){
   const msgs=s.messages||[];
   for(let i=0;i<msgs.length;i++){
-   if(msgs[i].role==='user'){
+   if(msgs[i].role==='user'&&msgs[i+1]&&msgs[i+1].role==='assistant'&&msgs[i+1].text){
     const uLow=(msgs[i].text||'').toLowerCase();
-    let sc=0;
-    for(const tok of qTokens)if(uLow.includes(tok))sc+=2;
-    if(sc>0&&msgs[i+1]&&msgs[i+1].role==='assistant'&&msgs[i+1].text){
-     histHits.push({sc,q:msgs[i].text,a:msgs[i+1].text});
-    }
+    let hit=0;for(const tok of qTokens)if(uLow.includes(tok))hit++;
+    if(hit>=need)hits.push({hit,a:msgs[i+1].text});
    }
   }
  }
- histHits.sort((a,b)=>b.sc-a.sc);
- if(histHits.length){
-  return histHits[0].a+'\n\n_(найдено в сохранённой истории чатов без интернета)_';
- }
- return '';
+ hits.sort((a,b)=>b.hit-a.hit);
+ return hits.length?hits[0].a+'\n\n(найдено в сохранённой истории чатов без интернета)':'';
 }
 function showOfflineDeckModal(){
  const deck=loadOfflineDeck();
  if(!deck.length)return alert('Офлайн-память пока пуста. Пока есть интернет, напишите: «Запомни для офлайна: ...» и список вопросов или конспект.');
- const preview=deck.slice(-20).map((x,i)=>`${i+1}. ${x.q} — ${x.a.slice(0,80)}${x.a.length>80?'…':''}`).join('\n');
- if(confirm(`В офлайн-памяти сохранено вопросов: ${deck.length}\n\nПоследние:\n${preview}\n\nНажмите «ОК», чтобы оставить базу, или «Отмена», если хотите очистить её.`))return;
- if(confirm('Точно очистить всю офлайн-память?')){saveOfflineDeck([]);alert('Офлайн-память очищена')}
+ const preview=deck.slice(-20).map((x,i)=>(i+1)+'. '+x.q+' — '+x.a.slice(0,80)+(x.a.length>80?'…':'')).join('\n');
+ if(!confirm('В офлайн-памяти вопросов: '+deck.length+'\n\nПоследние:\n'+preview+'\n\nОК — закрыть, «Отмена» — перейти к очистке.')){
+  if(confirm('Очистить всю офлайн-память?')){saveOfflineDeck([]);alert('Офлайн-память очищена')}
+ }
 }
 
 function shrinkImage(file){return new Promise((res,rej)=>{
@@ -340,11 +312,37 @@ function tickType(msg){
  el.innerHTML=md(full.slice(0,n));el.classList.toggle('typing',n<full.length);
  const L=document.getElementById('log');if(L.scrollHeight-L.scrollTop-L.clientHeight<160)L.scrollTop=1e9;
  if(n>=full.length)render()}
+
+const IMG={};
+function imgLoad(u){
+ if(IMG[u])return IMG[u];
+ const st=IMG[u]={s:'load'};
+ fetch(u).then(async r=>{
+  const ct=r.headers.get('content-type')||'';
+  if(r.ok&&ct.startsWith('image/')){st.b=URL.createObjectURL(await r.blob());st.s='ok'}else st.s='busy';
+  render();
+ }).catch(()=>{st.s='raw';render()});
+ return st}
+function imgFigure(x,mi,k,auto){
+ if(!x.url)return '<figure><figcaption>'+esc(x.who)+': не получилось</figcaption></figure>';
+ const u=x.url.replace(/"/g,'%22'),cap='<figcaption>'+esc(x.who)+'</figcaption>';
+ if(!auto&&!IMG[x.url])return '<figure><a href="'+u+'" target="_blank"><img src="'+u+'" loading="lazy" alt=""></a>'+cap+'</figure>';
+ const st=imgLoad(x.url);
+ if(st.s==='ok')return '<figure><a href="'+st.b+'" target="_blank"><img src="'+st.b+'" alt=""></a>'+cap+'</figure>';
+ if(st.s==='raw')return '<figure><a href="'+u+'" target="_blank"><img src="'+u+'" alt=""></a>'+cap+'</figure>';
+ if(st.s==='busy')return '<figure><div class="imgph">Бесплатный генератор занят или достиг лимита.<button type="button" data-retry="'+mi+':'+k+'">Повторить</button></div>'+cap+'</figure>';
+ return '<figure><div class="imgph">Рисую…</div>'+cap+'</figure>'}
+function retryImg(key){
+ const p=key.split(':').map(Number),m=currentMessages()[p[0]];if(!m||!m.images||!m.images[p[1]])return;
+ const x=m.images[p[1]];delete IMG[x.url];
+ x.url=x.url.replace(/seed=\d+/,'seed='+Math.floor(Math.random()*1e9));
+ saveSessions();render()}
+
 function exportCurrentChat(){
  const cur=sessions.find(s=>s.id===activeId);
  const msgs=cur&&cur.messages||[];
  if(!msgs.length)return alert('В чате пока нет сообщений');
- const lines=['# '+(cur.title||'Чат'), ''];
+ const lines=['# '+(cur.title||'Чат'),''];
  msgs.forEach(m=>{
   lines.push(m.role==='user'?'## Вы':'## Syntrating');
   lines.push(m.text||'');
@@ -400,869 +398,518 @@ FIXCSS = (
     ".dl-files{display:flex;flex-direction:column;gap:8px;margin-top:8px}"
     ".dl-file-card{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--ln);border-radius:10px;background:var(--pn)}"
     ".dl-file-card button{padding:6px 12px;border:1px solid var(--ac);border-radius:8px;background:var(--ac);color:#fff;cursor:pointer;font-weight:600}"
+    ".imgph{aspect-ratio:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:8px;padding:10px;border:1px dashed var(--ln);border-radius:10px;color:var(--mu);font-size:13px}"
+    ".imgph button{padding:6px 12px;border:1px solid var(--ln);border-radius:10px;background:var(--pn)}"
 )
-
-ADMIN_CLEANUP_JS = r"""
-<script>
-(function(){
- function removeUsersTab(){
-  document.querySelectorAll('button,a,[role="tab"],.tab,.nav-item').forEach(el=>{
-   const txt=(el.textContent||'').trim();
-   if(/^пользовател/i.test(txt)||/^users$/i.test(txt)){
-    const target=el.closest('li,div.tab,button,a')||el;
-    target.style.display='none';
-   }
-  });
-  document.querySelectorAll('[id*="user" i],[data-tab*="user" i],[data-section*="user" i]').forEach(el=>{
-   if(!el.closest('#keyGate')&&!el.closest('#nameGate')){
-    el.style.display='none';
-   }
-  });
- }
- if(document.readyState==='loading'){
-  document.addEventListener('DOMContentLoaded',()=>{removeUsersTab();setInterval(removeUsersTab,1200)});
- }else{
-  removeUsersTab();setInterval(removeUsersTab,1200);
- }
-})();
-</script>
-"""
 
 
 def _sub(text, old, new, label):
-  if old in text:
-    return text.replace(old, new, 1)
-  print("[fixes] не найдено место для правки:", label, flush=True)
-  return text
+    if old in text:
+        return text.replace(old, new, 1)
+    print("[fixes] не найдено место для правки:", label, flush=True)
+    return text
+
+
+def _re_sub(text, pattern, repl, label, flags=0):
+    out = re.sub(pattern, repl, text, count=1, flags=flags)
+    if out == text:
+        print("[fixes] не найдено место для правки:", label, flush=True)
+    return out
 
 
 def patch_page(page):
-  page2 = re.sub(
-      r"const col=n=>[^\n]*\n",
-      "const col=n=>modelColor(n);\n",
-      page,
-      count=1,
-  )
-  if page2 == page:
-    print("[fixes] не найдено место для правки: цвета", flush=True)
-  page = page2
-
-  page = _sub(
-      page,
-      "if(b=t.closest('[data-c]'))",
-      "if(b=t.closest('[data-dl]')){downloadGenFile(b.dataset.dl);return}\n"
-      " if(b=t.closest('[data-c]'))",
-      "скачивание файлов",
-  )
-
-  page2 = re.sub(
-      r"(msg\.shown=Math\.min\(full\.length,\(msg\.shown\|\|0\)\+step\);\s*)render\(\);",
-      lambda m: m.group(1) + "tickType(msg);",
-      page,
-      count=1,
-  )
-  if page2 == page:
-    print("[fixes] не найдено место для правки: печать ответа", flush=True)
-  page = page2
-
-  page = _sub(
-      page,
-      "let thumb='',textContent='';",
-      "let thumb='',textContent='',imgData=null;",
-      "handleFiles 1",
-  )
-  page = _sub(
-      page,
-      "try{thumb=await readFileAsDataUrl(f)}catch(e){}",
-      "try{imgData=await shrinkImage(f);thumb=imgData.thumb}catch(e){imgData=null}",
-      "handleFiles 2",
-  )
-  page2 = re.sub(
-      r"text:textContent\s*\}\);",
-      "text:textContent\n  });\n  if(imgData)ATT_DATA[pendingAtts[pendingAtts.length-1].id]=imgData;",
-      page,
-      count=1,
-  )
-  if page2 == page:
-    print("[fixes] не найдено место для правки: handleFiles 3", flush=True)
-  page = page2
-
-  page = _sub(
-      page,
-      "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
-      "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
-      "atts.forEach(x=>{delete ATT_DATA[x.id]});",
-      "apiAtts",
-  )
-
-  page = _sub(
-      page,
-      '<div id="hl" class="hist-list"></div>',
-      '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
-      '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
-      '<button type="button" onclick="exportCurrentChat()">Экспорт .md</button>'
-      '<button type="button" onclick="deleteCurrentChat()">Удалить</button>'
-      '<button type="button" onclick="showOfflineDeckModal()">Офлайн-база (<span id="offDeckCnt">0</span>)</button></div>'
-      '<div id="hl" class="hist-list"></div>',
-      "поиск и управление чатом",
-  )
-
-  page = _sub(
-      page,
-      "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
-      "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
-      "фильтр поиска",
-  )
-
-  page = _sub(
-      page,
-      "const a=memo()[nk(task)];\n const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';",
-      "const a=memo()[nk(task)]||searchOfflineAnswer(task);\n const txt=a?(a.includes('офлайн-памяти')||a.includes('истории чатов')?a:a+NOTE):'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете (или напишите «Запомни для офлайна: ...»), и потом он будет отвечать без сети.';",
-      "офлайн поиск",
-  )
-
-  page = _sub(
-      page,
-      "if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text))remember(effectiveTask,m.text);",
-      "if(m.text&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text)){remember(effectiveTask,m.text);const savedN=parseAndStoreDeck(m.text);if(savedN>0)m.text+='\\n\\n✔ Сохранено в офлайн-память вопросов: '+savedN;}",
-      "автосохранение офлайн-вопросов",
-  )
-
-  page = _sub(
-      page,
-      'h+=`<div class="a ${isTyping?\'typing\':\'\'}" data-m="${i}">${md(partText)}</div><div class="tools"><button data-c="${i}">${d.copy}</button></div>`;',
-      'h+=`<div class="a ${isTyping?\'typing\':\'\'}" data-m="${i}">${md(partText)}</div>${!isTyping?renderFilesBar(i,full):\'\'}<div class="tools"><button data-c="${i}">${d.copy}</button></div>`;',
-      "карточка скачивания файла",
-  )
-
-  page = _sub(
-      page, "applyLangUI();", "applyLangUI();updateOfflineBadge();", "счётчик офлайн-базы"
-  )
-
-  page = _sub(
-      page,
-      '<span id="addFileLbl">Добавить файл</span>\n    </button>',
-      '<span id="addFileLbl">Добавить файл</span>\n    </button>'
-      '<button type="button" onclick="toggleVoice()" style="background:transparent">'
-      '<svg class="ico" style="background:transparent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
-      '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/></svg>'
-      '<span id="voiceLbl">Голосовой ввод</span></button>',
-      "микрофон в меню +",
-  )
-
-  page = _sub(page, "</style>", FIXCSS + "</style>", "css")
-  page = _sub(page, "<script>", "<script>\n" + FIXJS, "script")
-  return page
+    # старый мат-фильтр страницы убираем: новый определён в FIXJS
+    a, b = page.find("const BAD_RE="), page.find("function cleanTex(s){")
+    if a != -1 and b > a:
+        page = page[:a] + page[b:]
+    else:
+        print("[fixes] не найдено место для правки: старый мат-фильтр", flush=True)
+    # md(): код (включая блоки file:) не портится удалением фигурных скобок
+    a, b = page.find("function md(s){"), page.find("const CENTER_LOGO_HTML=")
+    if a != -1 and b > a:
+        page = page[:a] + NEWMD + page[b:]
+    else:
+        print("[fixes] не найдено место для правки: md", flush=True)
+    page = _re_sub(page, r"const col=n=>[^\n]*\n", lambda m: "const col=n=>modelColor(n);\n", "цвета")
+    # картинки: умная загрузка и «Повторить»
+    a = page.find("if(m.images&&m.images.length)h+=")
+    b = page.find("</div>`;", a) if a != -1 else -1
+    if a != -1 and b != -1:
+        page = (page[:a] + "if(m.images&&m.images.length)h+='<div class=\"grid\">'+m.images.map((x,k)=>imgFigure(x,i,k,i===chat.length-1)).join('')+'</div>';"
+                + page[b + len("</div>`;"):])
+    else:
+        print("[fixes] не найдено место для правки: блок картинок", flush=True)
+    page = _sub(page, "if(b=t.closest('[data-c]'))",
+                "if(b=t.closest('[data-retry]')){retryImg(b.dataset.retry);return}\n"
+                " if(b=t.closest('[data-dl]')){downloadGenFile(b.dataset.dl);return}\n"
+                " if(b=t.closest('[data-c]'))", "обработчики кликов")
+    # «Пожаловаться» не нужна под системными сообщениями
+    page = _sub(page, "<button data-rp=\"${i}\">${rt('btn')}</button>",
+                "${SYS_RE.test(m.text||'')?'':'<button data-rp=\"'+i+'\">'+rt('btn')+'</button>'}", "кнопка жалобы")
+    # карточки «Скачать» для файлов
+    page = _sub(page, "${md(partText)}</div>", "${md(partText)}</div>${!isTyping?renderFilesBar(i,full):''}", "карточки файлов")
+    # плавная печать без перерисовки всего чата
+    page = _re_sub(page, r"(msg\.shown=Math\.min\(full\.length,\(msg\.shown\|\|0\)\+step\);\s*)render\(\);",
+                   lambda m: m.group(1) + "tickType(msg);", "печать ответа")
+    # фото: уменьшение на телефоне и отправка модели
+    page = _sub(page, "let thumb='',textContent='';", "let thumb='',textContent='',imgData=null;", "handleFiles 1")
+    page = _sub(page, "try{thumb=await readFileAsDataUrl(f)}catch(e){}",
+                "try{imgData=await shrinkImage(f);thumb=imgData.thumb}catch(e){imgData=null}", "handleFiles 2")
+    page = _re_sub(page, r"text:textContent\s*\}\);",
+                   lambda m: "text:textContent\n  });\n  if(imgData)ATT_DATA[pendingAtts[pendingAtts.length-1].id]=imgData;", "handleFiles 3")
+    page = _sub(page, "const apiAtts=atts.map(x=>({name:x.name,kind:x.kind,size:x.size,text:x.text}));",
+                "const apiAtts=atts.map(x=>{const d=ATT_DATA[x.id];return {name:x.name,kind:x.kind,size:x.size,text:x.text,data:d?d.data:'',mime:d?d.mime:''}});"
+                "atts.forEach(x=>{delete ATT_DATA[x.id]});", "apiAtts")
+    # поиск по чатам и управление чатом
+    page = _sub(page, '<div id="hl" class="hist-list"></div>',
+                '<input id="chatSearch" class="chat-search" placeholder="Поиск по чатам…" oninput="chatSearch=this.value.toLowerCase();renderHistory()">'
+                '<div class="chat-tools"><button type="button" onclick="renameCurrentChat()">Переименовать</button>'
+                '<button type="button" onclick="exportCurrentChat()">Экспорт .md</button>'
+                '<button type="button" onclick="deleteCurrentChat()">Удалить</button>'
+                '<button type="button" onclick="showOfflineDeckModal()">Офлайн-база (<span id="offDeckCnt">0</span>)</button></div>'
+                '<div id="hl" class="hist-list"></div>', "поиск и управление чатом")
+    page = _sub(page, "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0);",
+                "const list=sessions.filter(s=>Array.isArray(s.messages)&&s.messages.length>0&&(!chatSearch||(s.title||'').toLowerCase().includes(chatSearch)||s.messages.some(m=>(m.text||'').toLowerCase().includes(chatSearch))));",
+                "фильтр поиска")
+    # офлайн: поиск по памяти и истории
+    page = _sub(page,
+                "const a=memo()[nk(task)];\n const txt=a?a+NOTE:'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете, и потом он будет отвечать без сети.';",
+                "const a=memo()[nk(task)]||searchOfflineAnswer(task);\n const txt=a?(a.includes('офлайн-памяти')||a.includes('истории чатов')?a:a+NOTE):'Нет интернета, и этого вопроса нет в памяти. Задайте его один раз при интернете (или напишите «Запомни для офлайна: ...»), и потом он будет отвечать без сети.';",
+                "офлайн-поиск")
+    # автосохранение в офлайн-память только для запросов «запомни для офлайна»
+    page = _sub(page,
+                "if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text))remember(effectiveTask,m.text);",
+                "if(m.text&&!atts.length&&!/^(Ошибка|Не подключено|Запрос отменён|Нельзя отправлять|\\[ошибка)/.test(m.text))remember(effectiveTask,m.text);"
+                "if(m.text&&MEM_RE.test(effectiveTask)){const savedN=parseAndStoreDeck(m.text);if(savedN>0)m.text+='\\n\\n✔ Сохранено в офлайн-память вопросов: '+savedN}",
+                "автосохранение офлайн-вопросов")
+    page = _sub(page, "applyLangUI();", "applyLangUI();updateOfflineBadge();", "счётчик офлайн-базы")
+    page = _sub(page, '<span id="addFileLbl">Добавить файл</span>\n    </button>',
+                '<span id="addFileLbl">Добавить файл</span>\n    </button>'
+                '<button type="button" onclick="toggleVoice()">'
+                '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+                '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/></svg>'
+                '<span id="voiceLbl">Голосовой ввод</span></button>', "микрофон в меню +")
+    page = _sub(page, "</style>", FIXCSS + "</style>", "css")
+    page = _sub(page, "<script>", "<script>\n" + FIXJS, "script")
+    return page
 
 
 def patch_admin_page(ap):
-  ap = re.sub(
-      r"<button[^>]*>\s*Пользовател\w*\s*</button>|<a[^>]*>\s*Пользовател\w*\s*</a>",
-      "",
-      ap,
-      flags=re.I,
-  )
-  ap = _sub(
-      ap,
-      "<tr><th>#</th><th>Название</th><th>Провайдер</th><th>ID модели</th><th>Тип</th><th>Ключ</th><th>Пауза</th><th>Вызовы / OK / Ош.</th><th>Замен</th><th>Статус</th></tr>",
-      "<tr><th>#</th><th>Название</th><th>Провайдер</th><th>ID модели</th><th>Тип</th><th>Ключ</th><th>Пауза</th><th>Вызовы / OK / Ош.</th><th>Замен</th><th>Статус</th><th>Управление</th></tr>",
-      "админка: заголовок таблицы",
-  )
-  ap = _sub(
-      ap,
-      "<td>${esc(m.last_status||'ожидание')}</td>\n </tr>",
-      "<td>${esc(m.last_status||'ожидание')}</td>\n"
-      "  <td><button type=\"button\" onclick=\"togglePauseModel('${encodeURIComponent(m.name)}',${m.dead?'false':'true'})\" style=\"padding:5px 9px;font-size:12px\">${m.dead?'Снять паузу':'На паузу'}</button></td>\n </tr>",
-      "админка: кнопка паузы строки",
-  )
-  ap = _sub(
-      ap,
-      '<button class="pri" onclick="resetDead()">Сбросить паузы моделей</button>',
-      '<button class="pri" onclick="resetDead()">Сбросить паузы моделей</button>'
-      '<button onclick="testAllModels()">Проверить все модели</button>',
-      "админка: кнопка проверки",
-  )
-  ap = _sub(
-      ap,
-      "async function saveJson(){",
-      "async function togglePauseModel(encName,pause){const name=decodeURIComponent(encName);paint(await req('/api/admin/set-pause',{name,pause}));$('#statusMsg').textContent=(pause?'Поставлена на паузу: ':'Снята с паузы: ')+name}\n"
-      "async function testAllModels(){const d=await req('/api/admin/test-models',{});$('#statusMsg').textContent=d.msg||'Проверка запущена';setTimeout(loadState,2500)}\nasync function saveJson(){",
-      "админка: обработчики паузы и теста",
-  )
-  if "</body>" in ap:
-    ap = ap.replace("</body>", ADMIN_CLEANUP_JS + "</body>", 1)
-  else:
-    ap = ap + ADMIN_CLEANUP_JS
-  return ap
+    if HIDE_USERS_TAB:
+        ap = _sub(ap, "['us','Пользователи ('+D.users.length+')'],", "", "админка: вкладка «Пользователи»")
+    ap = _sub(ap, "${c(o.asks,'запросов всего')}",
+              "${c(o.today||0,'запросов сегодня')}${c(o.asks,'запросов всего')}", "админка: карточка")
+    ap = _sub(ap, '<button class="btn" data-a="cd_reset">Сбросить паузы</button>',
+              '<button class="btn" data-a="cd_reset">Сбросить паузы</button>'
+              '<button class="btn" data-a="m_test">${D.overview.testing?"Проверка идёт ("+D.overview.test_done+"/"+D.overview.test_total+")…":"Проверить все модели"}</button>',
+              "админка: кнопка проверки")
+    ap = _sub(ap, "if(a=='m_seed')", "if(a=='m_test')return act({action:'models_test'});\n if(a=='m_seed')", "админка: обработчик")
+    return ap
 
 
-# ---------- подготовка офлайн-базы вопросов (пока есть интернет) ----------
-def _memorize_answer(app, admin, job, task, history, atts, code, uname):
-  system = (
-      "Ты помогаешь подготовить офлайн-шпаргалку для ученика перед контрольной/экзаменом. "
-      "Разбери все вопросы, билеты, темы или приложенный текст/фото. "
-      "Для КАЖДОГО вопроса или темы выведи строго пару строк:\n"
-      "Вопрос: <краткая точная формулировка вопроса на том же языке, на котором задан вопрос>\n"
-      "Ответ: <чёткий, правильный, лаконичный ответ по фактам (даты, имена, события, определения), без воды>\n\n"
-      "Не используй markdown-таблицы и лишние вступления — только блоки «Вопрос: ...» и «Ответ: ...»."
-  )
-  if any(a.get("kind") == "image" and a.get("data") for a in atts):
-    return _vision_answer(
-        app,
-        admin,
-        job,
-        system + "\n\nЗапрос пользователя:\n" + task,
-        history,
-        atts,
-        code,
-        uname,
-    )
-  allm = app.load()
-  keyed = [
-      m for m in allm if app.has_key(m) and m.get("kind", "text") == "text"
-  ]
-  if not keyed:
-    return "Не подключено ни одной модели."
-  ed = app.pick_live(keyed, getattr(app, "EDITOR_PREF", []))
-  return app.safe(
-      ed,
-      system,
-      app.mkbase(history, task, code, atts, uname),
-      code,
-      job,
-      max_tokens=1800,
-      allow_fallback=True,
-      user_name=uname,
-  )[0]
-
-
-# ---------- фото: чтение моделью Gemini с запасным вариантом через OpenRouter ----------
-def _vision_answer(app, admin, job, task, history, atts, code, uname):
-  pics = [a for a in atts if a.get("kind") == "image" and a.get("data")][:3]
-  if not pics:
-    return "Не удалось прочитать фото (формат не поддерживается браузером). Попробуйте JPG или PNG."
-  system = (
-      "Посмотри на приложенные изображения и ответь на запрос пользователя. Отвечай точно и по делу, "
-      "без выдумок: если что-то не видно, так и скажи."
-  )
-  base_prompt = app.mkbase(history, task, code, atts, uname)
-  last = "нет ответа"
-
-  gem_models = [
-      m
-      for m in app.load()
-      if m.get("provider") == "gemini"
-      and m.get("kind", "text") == "text"
-      and app.has_key(m)
-      and not app.is_dead(m)
-  ]
-  if gem_models:
-    parts = [{"text": base_prompt}] + [
-        {
-            "inlineData": {
-                "mimeType": a.get("mime") or "image/jpeg",
-                "data": a["data"],
-            }
-        }
-        for a in pics
-    ]
-    body = {
-        "systemInstruction": {
-            "parts": [{"text": app.with_now(system, code, uname)}]
-        },
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"maxOutputTokens": 900},
-    }
-    for m in gem_models:
-      if app.is_cancelled(job):
-        return "Запрос отменён."
-      url = (
-          "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
-          % (
-              urllib.parse.quote(m["id"]),
-              os.environ.get(app.KEYS["gemini"], ""),
-          )
-      )
-      try:
-        d = app.post(url, {}, body)
-        out = "".join(
-            x.get("text", "") for x in d["candidates"][0]["content"]["parts"]
-        ).strip()
-        if out:
-          app.record_stat(m["name"], True, "OK (фото)")
-          return out
-        last = "пустой ответ"
-      except urllib.error.HTTPError as e:
-        e.read().decode("utf-8", "ignore")[:200]
-        last = "HTTP %d" % e.code
-        app.DEAD[m["name"]] = time.time() + (
-            3600 - app.DEAD_FOR if e.code == 404 else 0
-        )
-        app.record_stat(m["name"], False, last)
-      except Exception as ex:
-        last = str(ex)[:100]
-        app.record_stat(m["name"], False, last)
-
-  or_key = os.environ.get(app.KEYS.get("openrouter", ""), "")
-  if or_key and not app.is_cancelled(job):
-    or_cands = [
-        m
-        for m in app.load()
-        if m.get("provider") == "openrouter"
-        and m.get("kind", "text") == "text"
-        and app.has_key(m)
-        and not app.is_dead(m)
-        and (
-            "vl" in m["id"].lower()
-            or "vision" in m["id"].lower()
-            or "gemma" in m["id"].lower()
-        )
-    ]
-    if not or_cands:
-      or_cands = [
-          {
-              "name": "OpenRouter Vision",
-              "provider": "openrouter",
-              "id": "openrouter/free",
-              "kind": "text",
-          }
-      ]
-    content = [{"type": "text", "text": base_prompt}] + [
-        {
-            "type": "image_url",
-            "image_url": {
-                "url": f"data:{a.get('mime') or 'image/jpeg'};base64,{a['data']}"
-            },
-        }
-        for a in pics
-    ]
-    for m in or_cands[:3]:
-      try:
-        d = app.post(
-            app.BASES["openrouter"] + "/chat/completions",
-            {"Authorization": "Bearer " + or_key},
-            {
-                "model": m["id"],
-                "max_tokens": 900,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": app.with_now(system, code, uname),
-                    },
-                    {"role": "user", "content": content},
-                ],
-            },
-        )
-        out = (d["choices"][0]["message"].get("content") or "").strip()
-        if out:
-          app.record_stat(m["name"], True, "OK (фото)")
-          return out
-      except Exception as ex:
-        last = str(ex)[:100]
-        app.record_stat(m["name"], False, last)
-
-  if not gem_models and not or_key:
-    return "Фото сейчас анализировать нечем: нужен ключ GEMINI_API_KEY или OPENROUTER_API_KEY в настройках сервера."
-  return "Не удалось проанализировать фото (%s). Попробуйте позже." % last
-
-
-# ---------- проверка всех моделей или одного провайдера ----------
-def _test_all(app, provider_filter=""):
-  TEST.update(running=True, done=0, total=0, provider=provider_filter or "")
-  try:
-    ms = [
-        m
-        for m in app.load()
-        if m.get("kind", "text") == "text"
-        and app.has_key(m)
-        and (not provider_filter or m.get("provider") == provider_filter)
-    ]
-    TEST["total"] = len(ms)
-
-    def one(m):
-      try:
-        app.ask_checked(
-            m, "Отвечай одним словом.", "Скажи: ок", "ru", max_tokens=40
-        )
-        app.record_stat(m["name"], True, "OK (тест)")
-      except app.Soft as e:
-        cd = getattr(e, "cooldown", None) or app.DEAD_FOR
-        app.DEAD[m["name"]] = time.time() + max(0, cd - app.DEAD_FOR)
-        app.record_stat(m["name"], False, str(e)[:100] or "пауза/лимит")
-      except (KeyError, IndexError):
+# ---------- общие помощники ----------
+def _rec(admin, name, ok, status):
+    try:
+        admin._rec_model(name, ok=ok, status=status)
+    except Exception:
         pass
-      except Exception as ex:
-        app.DEAD[m["name"]] = time.time()
-        app.record_stat(m["name"], False, str(ex)[:100])
-      finally:
-        TEST["done"] += 1
-
-    with ThreadPoolExecutor(6) as ex:
-      list(ex.map(one, ms))
-  finally:
-    TEST.update(running=False, provider="")
 
 
-def _clean_jobs(app):
-  now = time.time()
-  with app.JOBS_LOCK:
-    for k in [
-        k
-        for k, j in app.JOBS.items()
-        if j.get("ts")
-        and ((now - j["ts"] > 3600 and j.get("done")) or now - j["ts"] > 10800)
-    ]:
-      app.JOBS.pop(k, None)
+def _stat(app, name, ok, status):
+    try:
+        app.record_stat(name, ok, status)
+    except Exception:
+        pass
 
 
-def _select_team_models(app, names, cap):
-  live_keyed = [
-      m
-      for m in app.load()
-      if m.get("kind", "text") == "text"
-      and app.has_key(m)
-      and not app.is_dead(m)
-  ]
-  if names:
-    named = [m for m in live_keyed if m["name"] in names]
-    if named:
-      return named[:cap]
-  pref_rank = {n: i for i, n in enumerate(TEAM_PREF)}
-  ordered = sorted(
-      live_keyed,
-      key=lambda m: (
-          0 if m["name"] in pref_rank else 1,
-          pref_rank.get(m["name"], 999),
-      ),
-  )
-  if ordered:
-    return ordered[:cap]
-  return [
-      m
-      for m in app.load()
-      if m.get("kind", "text") == "text" and app.has_key(m)
-  ][:cap]
+def _log(admin, kind, model, text):
+    try:
+        admin.log_event(kind, model, text)
+    except Exception:
+        pass
+
+
+def _count(admin):
+    try:
+        with admin.LOCK:
+            admin.STATS["asks"] += 1
+        admin._save()
+    except Exception:
+        pass
+
+
+# ---------- фото: Gemini, запасной вариант через OpenRouter ----------
+def _vision_answer(app, admin, job, task, history, atts, code, uname):
+    pics = [a for a in atts if a.get("kind") == "image" and a.get("data")][:3]
+    if not pics:
+        return "Не удалось прочитать фото (формат не поддерживается браузером). Попробуйте JPG или PNG."
+    system = ("Посмотри на приложенные изображения и ответь на запрос пользователя. Отвечай точно и по делу, "
+              "без выдумок: если что-то не видно, так и скажи.")
+    base_prompt = app.mkbase(history, task, code, atts, uname)
+    last = "нет ответа"
+    gem_models = [m for m in app.load() if m.get("provider") == "gemini" and m.get("kind", "text") == "text"
+                  and app.has_key(m) and not app.is_dead(m)]
+    if gem_models:
+        parts = [{"text": base_prompt}] + [
+            {"inlineData": {"mimeType": a.get("mime") or "image/jpeg", "data": a["data"]}} for a in pics]
+        body = {"systemInstruction": {"parts": [{"text": app.with_now(system, code, uname)}]},
+                "contents": [{"role": "user", "parts": parts}], "generationConfig": {"maxOutputTokens": 900}}
+        for m in gem_models:
+            if app.is_cancelled(job):
+                return "Запрос отменён."
+            url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (
+                urllib.parse.quote(m["id"]), os.environ.get(app.KEYS["gemini"], ""))
+            try:
+                d = app.post(url, {}, body)
+                out = "".join(x.get("text", "") for x in d["candidates"][0]["content"]["parts"]).strip()
+                if out:
+                    _stat(app, m["name"], True, "OK (фото)")
+                    _rec(admin, m["name"], True, "OK (фото)")
+                    return out
+                last = "пустой ответ"
+            except urllib.error.HTTPError as e:
+                text = e.read().decode("utf-8", "ignore")[:200]
+                last = "HTTP %d" % e.code
+                app.DEAD[m["name"]] = time.time() + (3600 - app.DEAD_FOR if e.code == 404 else 0)
+                _stat(app, m["name"], False, last)
+                _rec(admin, m["name"], False, last)
+                _log(admin, "limit" if e.code in (403, 429, 503) else "error", m["name"], text)
+            except Exception as ex:
+                last = str(ex)[:100]
+                _stat(app, m["name"], False, last)
+                _rec(admin, m["name"], False, last)
+    or_key = os.environ.get(app.KEYS.get("openrouter", ""), "")
+    if or_key and not app.is_cancelled(job):
+        cands = [m for m in app.load() if m.get("provider") == "openrouter" and m.get("kind", "text") == "text"
+                 and app.has_key(m) and not app.is_dead(m)
+                 and any(w in m["id"].lower() for w in ("vl", "vision", "gemma"))]
+        if not cands:
+            cands = [{"name": "OpenRouter Vision", "provider": "openrouter", "id": "openrouter/free", "kind": "text"}]
+        content = [{"type": "text", "text": base_prompt}] + [
+            {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (a.get("mime") or "image/jpeg", a["data"])}}
+            for a in pics]
+        for m in cands[:3]:
+            try:
+                d = app.post(app.BASES["openrouter"] + "/chat/completions", {"Authorization": "Bearer " + or_key},
+                             {"model": m["id"], "max_tokens": 900,
+                              "messages": [{"role": "system", "content": app.with_now(system, code, uname)},
+                                           {"role": "user", "content": content}]})
+                out = (d["choices"][0]["message"].get("content") or "").strip()
+                if out:
+                    _stat(app, m["name"], True, "OK (фото)")
+                    _rec(admin, m["name"], True, "OK (фото)")
+                    return out
+            except Exception as ex:
+                last = str(ex)[:100]
+                _stat(app, m["name"], False, last)
+                _rec(admin, m["name"], False, last)
+    if not gem_models and not or_key:
+        return "Фото сейчас анализировать нечем: нужен ключ GEMINI_API_KEY или OPENROUTER_API_KEY в настройках сервера."
+    return "Не удалось проанализировать фото (%s). Попробуйте позже." % last
+
+
+# ---------- офлайн-шпаргалка: пока есть интернет ----------
+def _memorize_answer(app, admin, job, task, history, atts, code, uname):
+    system = ("Ты помогаешь подготовить офлайн-шпаргалку. Разбери все вопросы, билеты, темы или приложенный текст/фото. "
+              "Для КАЖДОГО вопроса или темы выведи строго пару строк:\n"
+              "Вопрос: <краткая точная формулировка на том же языке>\n"
+              "Ответ: <чёткий, правильный, лаконичный ответ по фактам, без воды>\n\n"
+              "Не используй таблицы и вступления: только блоки «Вопрос: ...» и «Ответ: ...».")
+    if any(a.get("kind") == "image" and a.get("data") for a in atts):
+        return _vision_answer(app, admin, job, system + "\n\nЗапрос пользователя:\n" + task, history, atts, code, uname)
+    keyed = [m for m in app.load() if app.has_key(m) and m.get("kind", "text") == "text"]
+    if not keyed:
+        return "Не подключено ни одной модели."
+    ed = app.pick_live(keyed, getattr(app, "EDITOR_PREF", []))
+    return app.safe(ed, system, app.mkbase(history, task, code, atts, uname), code, job,
+                    max_tokens=1800, allow_fallback=True, user_name=uname)[0]
 
 
 # ---------- сплочённый совет нескольких моделей ----------
-def _team_council(
-    app,
-    job,
-    task,
-    history,
-    names,
-    editor,
-    rounds,
-    lang="ru",
-    attachments=None,
-    user_name="",
-):
-  code = app.norm_lang(lang)
-  lang_name = app.LANG_CONFIG[code]["lang_name"]
-  ev = job["events"]
-  cap = max(2, TEAM_COUNCIL_MAX)
-  models = _select_team_models(app, names, cap)
-  job["names"] = [m["name"] for m in models]
+def _select_team_models(app, names, cap):
+    live = [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m) and not app.is_dead(m)]
+    if names:
+        named = [m for m in live if m["name"] in names]
+        if named:
+            return named[:cap]
+    rank = {n: i for i, n in enumerate(TEAM_PREF)}
+    ordered = sorted(live, key=lambda m: (0 if m["name"] in rank else 1, rank.get(m["name"], 999)))
+    if ordered:
+        return ordered[:cap]
+    return [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)][:cap]
 
-  base = app.mkbase(history, task, code, attachments, user_name)
-  roles = [
-      "Архитектура, логика и структура решения",
-      "Практическая реализация, интерфейс и код",
-      "Баланс, риски, крайние случаи и проверка на ошибки",
-      "Удобство использования, детали и итоговая цельность",
-      "Финальная сверка полноты и качества ответа",
-  ]
-  answers = {}
-  ev.append({
-      "who": "Комната",
-      "text": f"Командный совет ({len(models)} моделей): распределение ролей и работа",
-  })
 
-  def ask_member(idx_m):
-    idx, m = idx_m
-    role = roles[idx % len(roles)]
-    sys_m = (
-        f"Ты участник сплочённой команды специалистов. Твой фокус: {role}. "
-        f"Отвечай на {lang_name} языке, по делу, без воды и без упоминания совета или моделей. "
-        f"Не используй LaTeX-команды (\\(, \\), \\[, \\], \\frac, скобки вида {{...}})."
-    )
-    return (
-        m,
-        role,
-        app.safe(
-            m,
-            sys_m,
-            base,
-            code,
-            job,
-            max_tokens=1100,
-            allow_fallback=True,
-            user_name=user_name,
-        ),
-    )
+def _team_council(app, job, task, history, names, editor, lang, attachments, user_name):
+    code = app.norm_lang(lang)
+    lang_name = app.LANG_CONFIG[code]["lang_name"]
+    ev = job["events"]
+    cap = max(2, TEAM_COUNCIL_MAX)
+    models = _select_team_models(app, names, cap)
+    job["names"] = [m["name"] for m in models]
+    base = app.mkbase(history, task, code, attachments, user_name)
+    roles = ["Архитектура, логика и структура решения",
+             "Практическая реализация, интерфейс и код",
+             "Баланс, риски, крайние случаи и проверка на ошибки",
+             "Удобство использования, детали и итоговая цельность",
+             "Финальная сверка полноты и качества ответа"]
+    answers = {}
+    ev.append({"who": "Комната", "text": "Командный совет (%d моделей): распределение ролей и работа" % len(models)})
 
-  with ThreadPoolExecutor(min(cap, len(models) or 1)) as ex:
-    res = list(ex.map(ask_member, enumerate(models)))
+    def ask_member(item):
+        idx, m = item
+        role = roles[idx % len(roles)]
+        sys_m = ("Ты участник сплочённой команды специалистов, работающей над единым решением без противоречий и повторов. "
+                 "Твой фокус: %s. Отвечай на %s языке, по делу, без воды и без упоминания совета или моделей. "
+                 "Не используй LaTeX-команды." % (role, lang_name))
+        return m, role, app.safe(m, sys_m, base, code, job, max_tokens=1100, allow_fallback=True, user_name=user_name)
 
-  if app.is_cancelled(job):
-    job["final"] = "Запрос отменён."
-    return
+    with ThreadPoolExecutor(min(cap, len(models) or 1)) as ex:
+        res = list(ex.map(ask_member, enumerate(models)))
+    if app.is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        return
+    for m, role, (t, via) in res:
+        label = "%s → %s" % (m["name"], via) if via else m["name"]
+        ev.append({"who": label, "text": "[%s]\n%s" % (role, t), "via": via})
+        if not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты"):
+            answers["%s (%s)" % (label, role)] = t
+    if app.is_cancelled(job):
+        job["final"] = "Запрос отменён."
+        return
+    all_live = [m for m in app.load() if app.has_key(m) and m.get("kind", "text") == "text" and not app.is_dead(m)]
+    ed = next((m for m in all_live if m["name"] == editor), None) or app.pick_live(all_live, app.EDITOR_PREF)
+    if not answers:
+        job["final"] = "Сейчас лимиты моделей временно исчерпаны. Подождите 1–2 минуты и повторите вопрос."
+    elif len(answers) == 1 or not ed:
+        job["final"] = next(iter(answers.values()))
+    else:
+        ev.append({"who": "Комната", "text": "Редактор (%s) объединяет работу команды в единый итог" % ed["name"]})
+        board = "\n\n".join("### %s\n%s" % (k, v[:2400]) for k, v in answers.items())
+        job["final"] = app.safe(
+            ed,
+            "Ты главный редактор. Объедини наработки команды в один цельный, точный и завершённый ответ на %s языке, "
+            "без противоречий, дублей и упоминания совета, ролей или моделей. Если нужен файл, оформи его блоком "
+            "```file:имя.расширение``` целиком. Не используй LaTeX-команды." % lang_name,
+            base + "\n\nНаработки команды:\n" + board, code, job,
+            max_tokens=2400, allow_fallback=True, user_name=user_name)[0]
 
-  for m, role, (t, via) in res:
-    label = f"{m['name']} → {via}" if via else m["name"]
-    ev.append({"who": label, "text": f"[{role}]\n{t}", "via": via})
-    if not t.startswith("[ошибка") and not t.startswith("Сейчас лимиты"):
-      answers[f"{label} ({role})"] = t
 
-  if app.is_cancelled(job):
-    job["final"] = "Запрос отменён."
-    return
+# ---------- проверка всех моделей одной кнопкой ----------
+def _test_all(app):
+    TEST.update(running=True, done=0, total=0)
+    try:
+        ms = [m for m in app.load() if m.get("kind", "text") == "text" and app.has_key(m)]
+        TEST["total"] = len(ms)
 
-  all_live = [
-      m
-      for m in app.load()
-      if app.has_key(m) and m.get("kind", "text") == "text" and not app.is_dead(m)
-  ]
-  ed = next(
-      (m for m in all_live if m["name"] == editor), None
-  ) or app.pick_live(all_live, app.EDITOR_PREF)
+        def one(m):
+            try:
+                app.ask_checked(m, "Отвечай одним словом.", "Скажи: ок", "ru", max_tokens=40)
+                _stat(app, m["name"], True, "OK (тест)")
+            except app.Soft as e:
+                cd = getattr(e, "cooldown", None) or app.DEAD_FOR
+                app.DEAD[m["name"]] = time.time() + max(0, cd - app.DEAD_FOR)
+                _stat(app, m["name"], False, str(e)[:100] or "пауза/лимит")
+            except (KeyError, IndexError):
+                pass            # модель ответила без текста: ключ и id рабочие
+            except Exception as ex:
+                app.DEAD[m["name"]] = time.time()
+                _stat(app, m["name"], False, str(ex)[:100])
+            finally:
+                TEST["done"] += 1
+        with ThreadPoolExecutor(6) as ex:
+            list(ex.map(one, ms))
+    finally:
+        TEST["running"] = False
 
-  if not answers:
-    job["final"] = (
-        "Сейчас лимиты моделей временно исчерпаны. Подожди 1–2 минуты и повтори"
-        " вопрос."
-    )
-  elif len(answers) == 1 or not ed:
-    job["final"] = next(iter(answers.values()))
-  else:
-    ev.append({
-        "who": "Комната",
-        "text": "Редактор (%s) объединяет работу команды в единый итог" % ed["name"],
-    })
-    board = "\n\n".join(
-        "### %s\n%s" % (k, v[:2400]) for k, v in answers.items()
-    )
-    job["final"] = app.safe(
-        ed,
-        f"Ты главный редактор. Объедини наработки команды в один цельный, точный и завершённый ответ на {lang_name} языке, "
-        f"без противоречий, дублей и упоминания совета, ролей или моделей. Если в задаче нужен файл — оформи его в блоке ```file:имя.расширение``` целиком. "
-        f"Не используй LaTeX-команды (\\(, \\), \\[, \\], \\frac, скобки вида {{...}}).",
-        base + "\n\nНаработки команды:\n" + board,
-        code,
-        job,
-        max_tokens=2400,
-        allow_fallback=True,
-        user_name=user_name,
-    )[0]
+
+def _clean_jobs(app):
+    now = time.time()
+    with app.JOBS_LOCK:
+        for k in [k for k, j in app.JOBS.items()
+                  if j.get("ts") and ((now - j["ts"] > 3600 and j.get("done")) or now - j["ts"] > 10800)]:
+            app.JOBS.pop(k, None)
 
 
 # ---------- подключение ----------
 def apply(app, admin=None):
-  app.COUNCIL_MAX = max(2, TEAM_COUNCIL_MAX)
-  app.classify_local = classify_local
-  app.has_profanity = has_profanity
+    app.COUNCIL_MAX = max(2, TEAM_COUNCIL_MAX)
+    app.classify_local = classify_local
+    app.has_profanity = has_profanity
 
-  orig_dead_left = app.dead_left
+    orig_with_now = app.with_now
+    app.with_now = lambda system, lang="ru", user_name="": orig_with_now(system, lang, user_name) + "\n" + STYLE + "\n" + FILE_RULE
+    orig_now_context = app.now_context
+    app.now_context = lambda lang="ru", user_name="": orig_now_context(lang, user_name).replace(
+        "Обращайся к нему по имени естественно.", "Используй имя редко.")
 
-  def dead_left(m):
-    with MANUAL_PAUSED_LOCK:
-      if m["name"] in MANUAL_PAUSED:
-        return 86400
-    return orig_dead_left(m)
+    # для запросов про код сначала берём «кодерские» модели (профиль хранится в своём потоке)
+    orig_pick = app.pick_live
 
-  app.dead_left = dead_left
-  app.is_dead = lambda m: app.dead_left(m) > 0
+    def pick_live(models, prefs):
+        if getattr(_tl, "profile", "fast") == "code":
+            prefs = ["Gemini 3.5 Flash-Lite", "Qwen3 Coder · OpenRouter", "DeepSeek V3 · OpenRouter",
+                     "GPT-OSS 120B · Groq"] + list(prefs)
+        return orig_pick(models, prefs)
+    app.pick_live = pick_live
 
-  orig_with_now = app.with_now
+    # модель на паузе не вызываем первой: берём живую из запасных
+    orig_safe = app.safe
 
-  def with_now(system, lang="ru", user_name=""):
-    extra = STYLE + "\n" + FILE_RULE
-    if getattr(app, "_team_mode", False):
-      extra += "\n" + TEAM_RULE
-    return orig_with_now(system, lang, user_name) + "\n" + extra
+    def safe(m, *a, **kw):
+        if app.is_dead(m) and kw.get("allow_fallback", True):
+            alt = app.fallbacks(m)
+            if alt:
+                m = alt[0]
+        return orig_safe(m, *a, **kw)
+    app.safe = safe
 
-  app.with_now = with_now
+    # у Pollinations каждая картинка со своим seed (повтор даёт новую)
+    orig_gen = app.gen_image
 
-  orig_now_context = app.now_context
-  app.now_context = lambda lang="ru", user_name="": orig_now_context(
-      lang, user_name
-  ).replace("Обращайся к нему по имени естественно.", "Используй имя редко.")
+    def gen_image(m, prompt):
+        u = orig_gen(m, prompt)
+        if m.get("provider") == "pollinations" and "seed=" not in u:
+            u += "&seed=%d" % random.randint(1, 10 ** 9)
+        return u
+    app.gen_image = gen_image
 
-  orig_pick = app.pick_live
+    # статистика админки: резервная модель считалась дважды
+    if admin is not None and hasattr(admin, "_rec_model"):
+        orig_rec = admin._rec_model
 
-  def pick_live(models, prefs):
-    prof = getattr(app, "_current_profile", "fast")
-    if prof == "code":
-      code_pref = [
-          "Gemini 3.5 Flash-Lite",
-          "Qwen3 Coder · OpenRouter",
-          "DeepSeek V3 · OpenRouter",
-          "GPT-OSS 120B · Groq",
-      ] + list(prefs)
-      return orig_pick(models, code_pref)
-    return orig_pick(models, prefs)
+        def rec(name, ok=None, status=None, switched=False):
+            if ok is True and status == "OK (резерв)":
+                return orig_rec(name, ok=None, status=status, switched=False)
+            return orig_rec(name, ok=ok, status=status, switched=switched)
+        admin._rec_model = rec
 
-  app.pick_live = pick_live
+    # запуск задачи
+    orig_run = app.run
 
-  orig_safe = app.safe
+    def run(job, task, history, names, editor, rounds, mode="auto", fast=None, lang="ru", attachments=None, user_name=""):
+        job.setdefault("ts", time.time())
+        atts = attachments or []
+        code, uname = app.norm_lang(lang), (user_name or "").strip()[:40]
+        _tl.profile = classify_profile(task, bool(atts))
+        own = None
+        if MEMORIZE_RE.search(task or ""):
+            own = "memorize"
+        elif any(a.get("kind") == "image" for a in atts):
+            own = "vision"
+        elif mode in ("auto", "fast", None, "") and not IMG_RE.search((task or "").lower()) and is_team_task(task):
+            own = "team"
+        if not own:
+            return orig_run(job, task, history, names, editor, rounds, mode, fast, lang, attachments, user_name)
+        if admin is not None:
+            _count(admin)
+        try:
+            if app.has_profanity(task) or app.has_profanity(uname):
+                job["final"] = PROFANITY_MSG
+            elif own == "memorize":
+                job["final"] = _memorize_answer(app, admin, job, task, history, atts, code, uname)
+            elif own == "vision":
+                job["final"] = _vision_answer(app, admin, job, task, history, atts, code, uname)
+            else:
+                _team_council(app, job, task, history, list(names or []), editor, lang, atts, uname)
+        except Exception as e:
+            job["final"] = "Ошибка: %s" % str(e)[:200]
+        finally:
+            job["done"] = True
+    app.run = run
 
-  def safe(m, *a, **kw):
-    if app.is_dead(m) and kw.get("allow_fallback", True):
-      alt = app.fallbacks(m)
-      if alt:
-        m = alt[0]
-    out, via = orig_safe(m, *a, **kw)
-    if via and hasattr(app, "record_stat"):
-      app.record_stat(m["name"], True, f"заменена на {via}", switched=False)
-    return out, via
+    # защита входящих запросов
+    orig_get, orig_post = app.H.do_GET, app.H.do_POST
 
-  app.safe = safe
+    def do_get(self):
+        p = urllib.parse.urlparse(self.path)
+        if p.path == "/health":
+            return self.send("ok", ctype="text/plain")
+        if p.path == "/api/job" and "id" not in urllib.parse.parse_qs(p.query):
+            return self.send({"error": "no id"}, 400)
+        return orig_get(self)
 
-  orig_gen = app.gen_image
+    def do_post(self):
+        if urllib.parse.urlparse(self.path).path != "/api/ask":
+            return orig_post(self)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > MAX_BODY:
+            return self.send({"error": "Слишком большой запрос"}, 413)
+        raw = self.rfile.read(n)
+        self.rfile = BytesIO(raw)
+        if not self.authed():
+            return orig_post(self)
+        try:
+            d = json.loads(raw)
+            assert isinstance(d, dict)
+        except Exception:
+            return self.send({"error": "Некорректный JSON"}, 400)
+        d["task"] = str(d.get("task", ""))[:MAX_TASK]
+        d["user_name"] = re.sub(r"[\x00-\x1f]+", " ", str(d.get("user_name", "")))[:40]
+        d["models"] = [str(x)[:80] for x in (d.get("models") or [])[:10]]
+        d["history"] = [{"role": str(h.get("role", ""))[:12], "text": str(h.get("text", ""))[:1500]}
+                        for h in (d.get("history") or [])[-6:] if isinstance(h, dict)]
+        atts = []
+        for a in (d.get("attachments") or [])[:6]:
+            if not isinstance(a, dict):
+                continue
+            is_img = a.get("kind") == "image"
+            data = str(a.get("data", "")) if is_img else ""
+            try:
+                size = int(a.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            atts.append({"name": str(a.get("name", ""))[:120], "kind": "image" if is_img else "file", "size": size,
+                         "text": str(a.get("text", ""))[:2000], "data": data if len(data) <= 600000 else "",
+                         "mime": str(a.get("mime", ""))[:30]})
+        d["attachments"] = atts
+        ip = admin.ip_of(self) if (admin is not None and hasattr(admin, "ip_of")) else self.client_address[0]
+        ok, msg = quota_take(ip)
+        if not ok:
+            job = {"events": [], "done": True, "cancel": False, "final": msg, "ts": time.time()}
+            if hasattr(app, "register_job"):
+                jid = app.register_job(job)
+            else:
+                import uuid
+                jid = uuid.uuid4().hex
+                with app.JOBS_LOCK:
+                    app.JOBS[jid] = job
+            return self.send({"id": jid})
+        body = json.dumps(d, ensure_ascii=False).encode()
+        self.rfile = BytesIO(body)
+        self.headers.replace_header("Content-Length", str(len(body)))
+        return orig_post(self)
+    app.H.do_GET, app.H.do_POST = do_get, do_post
 
-  def gen_image(m, prompt):
-    u = orig_gen(m, prompt)
-    if m.get("provider") == "pollinations" and "seed=" not in u:
-      u += "&seed=%d" % random.randint(1, 10**9)
-    return u
+    def cleaner():
+        while True:
+            time.sleep(600)
+            _clean_jobs(app)
+    threading.Thread(target=cleaner, daemon=True).start()
 
-  app.gen_image = gen_image
+    # админка (admin.py): проверка моделей, счётчик за сегодня
+    if admin is not None:
+        orig_act = admin.act
 
-  orig_run = app.run
+        def act(d):
+            if d.get("action") == "models_test":
+                if not TEST["running"]:
+                    threading.Thread(target=_test_all, args=(app,), daemon=True).start()
+                return {"ok": True}
+            return orig_act(d)
+        admin.act = act
 
-  def run(
-      job,
-      task,
-      history,
-      names,
-      editor,
-      rounds,
-      mode="auto",
-      fast=None,
-      lang="ru",
-      attachments=None,
-      user_name="",
-  ):
-    job.setdefault("ts", time.time())
-    atts = attachments or []
-    app._current_profile = classify_profile(task, bool(atts))
-    team = is_team_task(task, bool(atts))
-    app._team_mode = team
-    code, uname = app.norm_lang(lang), (user_name or "").strip()[:40]
+        orig_snapshot = admin.snapshot
 
-    if MEMORIZE_RE.search(task or ""):
-      try:
-        app.record_stat("Offline-Deck", True, "подготовка")
-        if app.has_profanity(task) or app.has_profanity(uname):
-          job["final"] = (
-              "Сообщение или имя содержат недопустимую лексику. Пожалуйста,"
-              " переформулируйте без мата."
-          )
-        else:
-          job["final"] = _memorize_answer(
-              app, admin, job, task, history, atts, code, uname
-          )
-      except Exception as e:
-        job["final"] = "Ошибка: %s" % str(e)[:200]
-      finally:
-        app._team_mode = False
-        job["done"] = True
-      return
+        def snapshot():
+            s = orig_snapshot()
+            s["overview"].update(today=used_today(), limit_user=USER_LIMIT, testing=TEST["running"],
+                                 test_done=TEST["done"], test_total=TEST["total"])
+            return s
+        admin.snapshot = snapshot
+        if hasattr(admin, "ADMIN_PAGE"):
+            admin.ADMIN_PAGE = patch_admin_page(admin.ADMIN_PAGE)
 
-    if any(a.get("kind") == "image" for a in atts):
-      try:
-        if app.has_profanity(task) or app.has_profanity(uname):
-          job["final"] = (
-              "Сообщение или имя содержат недопустимую лексику. Пожалуйста,"
-              " переформулируйте без мата."
-          )
-        else:
-          job["final"] = _vision_answer(
-              app, admin, job, task, history, atts, code, uname
-          )
-      except Exception as e:
-        job["final"] = "Ошибка: %s" % str(e)[:200]
-      finally:
-        app._team_mode = False
-        job["done"] = True
-      return
-
-    eff_mode = (
-        "council"
-        if (team and mode in ("auto", "fast", None, ""))
-        else (mode or "auto")
-    )
-    if eff_mode == "auto":
-      eff_mode = classify_local(task, bool(atts))
-    eff_rounds = (
-        max(rounds or 1, 2) if (team and eff_mode == "council") else rounds
-    )
-    eff_names = list(names or [])
-    if not eff_names and team:
-      picked = _select_team_models(app, [], max(2, TEAM_COUNCIL_MAX))
-      eff_names = [m["name"] for m in picked]
-
-    try:
-      if eff_mode == "council" and team:
-        if app.has_profanity(task) or app.has_profanity(uname):
-          job["final"] = (
-              "Сообщение или имя содержат недопустимую лексику. Пожалуйста,"
-              " переформулируйте без мата."
-          )
-          return
-        _team_council(
-            app,
-            job,
-            task,
-            history,
-            eff_names,
-            editor,
-            eff_rounds,
-            code,
-            atts,
-            user_name=uname,
-        )
-        return
-      return orig_run(
-          job,
-          task,
-          history,
-          eff_names,
-          editor,
-          eff_rounds,
-          eff_mode,
-          fast,
-          lang,
-          attachments,
-          user_name,
-      )
-    finally:
-      app._team_mode = False
-
-  app.run = run
-
-  orig_get, orig_post = app.H.do_GET, app.H.do_POST
-
-  def do_get(self):
-    p = urllib.parse.urlparse(self.path)
-    if p.path == "/health":
-      return self.send("ok", ctype="text/plain")
-    if p.path == "/api/job" and "id" not in urllib.parse.parse_qs(p.query):
-      return self.send({"error": "no id"}, 400)
-    return orig_get(self)
-
-  def do_post(self):
-    parsed_path = urllib.parse.urlparse(self.path).path
-    if parsed_path == "/api/admin/test-models":
-      if not self.authed():
-        return self.send({"error": "auth"}, 401)
-      if not TEST["running"]:
-        threading.Thread(target=_test_all, args=(app, ""), daemon=True).start()
-      return self.send({"ok": True, "msg": "Проверка моделей запущена"})
-    if parsed_path == "/api/admin/set-pause":
-      if not self.authed():
-        return self.send({"error": "auth"}, 401)
-      try:
-        n = int(self.headers.get("Content-Length") or 0)
-        d = json.loads(self.rfile.read(n))
-      except Exception:
-        return self.send({"ok": False, "error": "Некорректный JSON"}, 400)
-      name = str(d.get("name") or "")
-      pause = bool(d.get("pause"))
-      if name:
-        with MANUAL_PAUSED_LOCK:
-          if pause:
-            MANUAL_PAUSED.add(name)
-          else:
-            MANUAL_PAUSED.discard(name)
-            app.DEAD.pop(name, None)
-      return self.send({"ok": True, **app.build_admin_snapshot()})
-    if parsed_path != "/api/ask":
-      return orig_post(self)
-    try:
-      n = int(self.headers.get("Content-Length") or 0)
-    except ValueError:
-      n = 0
-    if n <= 0 or n > MAX_BODY:
-      return self.send({"error": "Слишком большой запрос"}, 413)
-    raw = self.rfile.read(n)
-    try:
-      d = json.loads(raw)
-      assert isinstance(d, dict)
-    except Exception:
-      return self.send({"error": "Некорректный JSON"}, 400)
-    if not self.authed():
-      self.rfile = BytesIO(raw)
-      return orig_post(self)
-    d["task"] = str(d.get("task", ""))[:MAX_TASK]
-    d["user_name"] = re.sub(
-        r"[\x00-\x1f]+", " ", str(d.get("user_name", ""))
-    )[:40]
-    d["models"] = [str(x)[:80] for x in (d.get("models") or [])[:10]]
-    d["history"] = [
-        {"role": str(h.get("role", ""))[:12], "text": str(h.get("text", ""))[:1500]}
-        for h in (d.get("history") or [])[-6:]
-        if isinstance(h, dict)
-    ]
-    atts = []
-    for a in (d.get("attachments") or [])[:6]:
-      if not isinstance(a, dict):
-        continue
-      is_img = a.get("kind") == "image"
-      data = str(a.get("data", "")) if is_img else ""
-      try:
-        size = int(a.get("size") or 0)
-      except (TypeError, ValueError):
-        size = 0
-      atts.append({
-          "name": str(a.get("name", ""))[:120],
-          "kind": "image" if is_img else "file",
-          "size": size,
-          "text": str(a.get("text", ""))[:2000],
-          "data": data if len(data) <= 600000 else "",
-          "mime": str(a.get("mime", ""))[:30],
-      })
-    d["attachments"] = atts
-    ip_str = (
-        admin.ip_of(self)
-        if (admin and hasattr(admin, "ip_of"))
-        else (self.client_address[0] if self.client_address else "0.0.0.0")
-    )
-    ok, msg = quota_take(ip_str)
-    if not ok:
-      jid = app.register_job({
-          "events": [],
-          "done": True,
-          "cancel": False,
-          "final": msg,
-          "ts": time.time(),
-      })
-      return self.send({"id": jid})
-    body = json.dumps(d, ensure_ascii=False).encode()
-    self.rfile = BytesIO(body)
-    self.headers.replace_header("Content-Length", str(len(body)))
-    return orig_post(self)
-
-  app.H.do_GET, app.H.do_POST = do_get, do_post
-
-  def cleaner():
-    while True:
-      time.sleep(600)
-      _clean_jobs(app)
-
-  threading.Thread(target=cleaner, daemon=True).start()
-
-  orig_snap = app.build_admin_snapshot
-
-  def build_admin_snapshot():
-    s = orig_snap()
-    s["today_asks"] = used_today()
-    s["testing"] = TEST["running"]
-    s["test_done"] = TEST["done"]
-    s["test_total"] = TEST["total"]
-    return s
-
-  app.build_admin_snapshot = build_admin_snapshot
-
-  app.ADMIN_PAGE = patch_admin_page(app.ADMIN_PAGE)
-  app.PAGE = patch_page(app.PAGE)
+    app.PAGE = patch_page(app.PAGE)
