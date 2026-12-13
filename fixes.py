@@ -23,14 +23,17 @@ MAX_BODY = 3500000
 USAGE = {"day": "", "total": 0, "ips": {}}
 USAGE_LOCK = threading.Lock()
 TEST = {"running": False, "done": 0, "total": 0}
-_tl = threading.local()          # профиль запроса (код/текст) только для своего потока: без гонок между пользователями
+_tl = threading.local()
 
 TEAM_PREF = [
     "Gemini 3.5 Flash-Lite",
-    "DeepSeek V3 · OpenRouter",
-    "Qwen3 Coder · OpenRouter",
+    "GLM Flash",
     "GPT-OSS 120B · Groq",
-    "Qwen3 235B A22B · OpenRouter",
+]
+CODE_PREF = [
+    "Gemini 3.5 Flash-Lite",
+    "GLM Flash",
+    "GPT-OSS 120B · Groq",
 ]
 PROFANITY_MSG = "Сообщение или имя содержат недопустимую лексику. Пожалуйста, переформулируйте без мата."
 
@@ -207,7 +210,6 @@ function downloadGenFile(key){
  setTimeout(()=>URL.revokeObjectURL(u),2000);
 }
 
-// --- офлайн-память вопросов и ответов (localStorage) ---
 function loadOfflineDeck(){
  try{const a=JSON.parse(localStorage.offlineDeck||'[]');return Array.isArray(a)?a:[]}catch(e){return[]}
 }
@@ -687,7 +689,7 @@ def _test_all(app):
                 app.ask_checked(m, "Отвечай одним словом.", "Скажи: ок", "ru", max_tokens=40)
                 _stat(app, m["name"], True, "OK (тест)")
             except app.Soft as e:
-                cd = getattr(e, "cooldown", None) or app.DEAD_FOR
+                cd = getattr(e, "cooldown", None) or getattr(app, "DEAD_FOR", 100)
                 app.DEAD[m["name"]] = time.time() + max(cd, 60)
                 _stat(app, m["name"], False, str(e)[:100] or "пауза/лимит")
             except (KeyError, IndexError):
@@ -733,8 +735,7 @@ def apply(app, admin=None):
 
     def pick_live(models, prefs):
         if getattr(_tl, "profile", "fast") == "code":
-            prefs = ["Gemini 3.5 Flash-Lite", "Qwen3 Coder · OpenRouter", "DeepSeek V3 · OpenRouter",
-                     "GPT-OSS 120B · Groq"] + list(prefs)
+            prefs = CODE_PREF + list(prefs)
         return orig_pick(models, prefs)
     app.pick_live = pick_live
 
