@@ -11,9 +11,6 @@ import fixes
 
 
 def main():
-    admin.install(app)
-    fixes.apply(app, admin)
-
     hosted = bool(os.environ.get("PORT"))
     port = int(os.environ.get("PORT", "8000"))
 
@@ -22,9 +19,26 @@ def main():
     if not os.environ.get("ADMIN_PASSWORD"):
         print("Внимание: ADMIN_PASSWORD не задан, админ-панель будет закрыта.", flush=True)
 
-    app.load()
+    if callable(getattr(admin, "install", None)):
+        admin.install(app)
+    else:
+        print("Внимание: в модуле admin не найдена функция install(app).", flush=True)
+
+    fixes.apply(app, admin)
+
+    try:
+        app.load()
+    except Exception as e:
+        print("Внимание: ошибка при первичной загрузке моделей:", str(e)[:160], flush=True)
+
     print("Syntrating запущен на порту %d (админка: /admin)" % port, flush=True)
-    app.ThreadingHTTPServer(("0.0.0.0" if hosted else "127.0.0.1", port), app.H).serve_forever()
+    server = app.ThreadingHTTPServer(("0.0.0.0" if hosted else "127.0.0.1", port), app.H)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nОстановка сервера...", flush=True)
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":
