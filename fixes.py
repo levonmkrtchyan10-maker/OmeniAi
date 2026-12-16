@@ -4,8 +4,8 @@
 Ничего в app.py и admin.py править не нужно.
 
 Управление моделями без правки кода (переменные в Render → Environment):
-  BLOCKED_MODELS       список имён или id через запятую: эти модели полностью скрываются
-  UNBLOCK_MODELS     список имён или id через запятую: вернуть модель, заблокированную по умолчанию
+  BLOCKED_MODELS   список имён или id через запятую: эти модели полностью скрываются
+  UNBLOCK_MODELS   список имён или id через запятую: вернуть модель, заблокированную по умолчанию
   GITHUB_MODELS_TOKEN  ключ GitHub Models (бесплатные GPT-4.1 и др.), по желанию
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -29,10 +29,9 @@ MAX_BODY = 3500000
 USAGE = {"day": "", "total": 0, "ips": {}}
 USAGE_LOCK = threading.Lock()
 TEST = {"running": False, "done": 0, "total": 0}
-USER_HIDDEN = set()
 _tl = threading.local()
 
-# порядок предпочтения: сначала то, что реально работало
+# порядок предпочтения: сначала то, что у вас реально работало
 TEAM_PREF = [
     "Gemini 3.5 Flash-Lite",
     "GPT-OSS 120B · Groq",
@@ -64,6 +63,7 @@ def _t(name, provider, mid):
     return dict(name=name, provider=provider, id=mid, kind="text")
 
 
+# id взяты из актуальных каталогов (ноябрь–декабрь 2026); работоспособность покажет «Проверить все модели»
 EXTRA_MODELS = [
     # OpenRouter (бесплатные :free)
     _t("Nemotron 3 Ultra 550B · OpenRouter", "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
@@ -74,13 +74,13 @@ EXTRA_MODELS = [
     # Groq: готовые «агентные» системы (могут сами искать в интернете)
     _t("Groq Compound Mini", "groq", "groq/compound-mini"),
     _t("Groq Compound", "groq", "groq/compound"),
-    # Google Gemini
+    # Google Gemini: у каждой модели свой дневной лимит, поэтому больше моделей = больше бесплатных запросов
     _t("Gemini 3.1 Flash-Lite", "gemini", "gemini-3.1-flash-lite"),
     _t("Gemini 2.5 Flash-Lite", "gemini", "gemini-2.5-flash-lite"),
     _t("Gemini 3.5 Flash", "gemini", "gemini-3.5-flash"),
     _t("Gemini 3.6 Flash", "gemini", "gemini-3.6-flash"),
     _t("Gemini 3.8 Flash", "gemini", "gemini-3.8-flash"),
-    # GitHub Models (нужен GITHUB_MODELS_TOKEN)
+    # GitHub Models (нужен GITHUB_MODELS_TOKEN; лимиты небольшие)
     _t("GPT-4.1 · GitHub", "github", "openai/gpt-4.1"),
     _t("GPT-4.1 mini · GitHub", "github", "openai/gpt-4.1-mini"),
     _t("DeepSeek V3 · GitHub", "github", "deepseek/DeepSeek-V3-0324"),
@@ -88,17 +88,17 @@ EXTRA_MODELS = [
     _t("Phi-4 · GitHub", "github", "microsoft/Phi-4"),
 ]
 
-# Нерабочие / недоступные модели: скрываются везде
+# Нерабочие / недоступные модели: скрываются везде (проверено вашими тестами и каталогами провайдеров)
 DEAD_MODELS = {
-    # Groq
+    # Groq: выведены из эксплуатации 16.08.2026 или только для Enterprise
     "llama 3.3 70b · groq", "llama-3.3-70b-versatile", "llama-3.1-8b-instant",
     "muse spark open · groq", "muse spark open", "meta-models/muse-spark-open",
     "llama 4 scout · groq", "meta-llama/llama-4-scout-17b-16e-instruct",
     "deepseek distill 70b · groq", "deepseek-r1-distill-llama-70b",
     "kimi k2 instruct · groq", "moonshotai/kimi-k2-instruct",
-    # Gemini
+    # Gemini: id больше не отвечает
     "gemini flash (бесплатно)", "gemini-2.5-flash",
-    # OpenRouter
+    # OpenRouter: больше не бесплатные или неверный id
     "gemma 4 12b · openrouter", "google/gemma-4-12b-it:free",
     "gemma 4 26b a4b · openrouter", "google/gemma-4-26b-a4b-it:free",
     "nemotron 3 ultra · openrouter", "nvidia/nemotron-3-ultra:free",
@@ -134,16 +134,30 @@ def is_blocked_model(m):
         return False
     name = str(m.get("name") or "").strip().lower()
     mid = str(m.get("id") or "").strip().lower()
-    return name in DEAD_MODELS or mid in DEAD_MODELS or name in USER_HIDDEN
+    return name in DEAD_MODELS or mid in DEAD_MODELS
 
 
 def _is_blocked_name(val):
-    low = str(val or "").strip().lower()
-    return low in DEAD_MODELS or low in USER_HIDDEN
+    return str(val or "").strip().lower() in DEAD_MODELS
+
+
+def _clean_container(obj):
+    changed = False
+    if isinstance(obj, list):
+        filtered = [x for x in obj if not is_blocked_model(x) and not _is_blocked_name(x)]
+        if len(filtered) != len(obj):
+            obj[:] = filtered
+            changed = True
+    elif isinstance(obj, dict):
+        keys = [k for k, v in obj.items() if _is_blocked_name(k) or is_blocked_model(v)]
+        for k in keys:
+            obj.pop(k, None)
+            changed = True
+    return changed
 
 
 def _prune_models(app, admin=None):
-    """Убирает заблокированные модели из пауз, отключённых и статистики."""
+    """Убирает заблокированные модели из служебных списков, пауз, отключённых и статистики."""
     changed = False
     if isinstance(getattr(app, "DEAD", None), dict):
         for k in [k for k in app.DEAD if _is_blocked_name(k)]:
@@ -283,7 +297,7 @@ def used_today():
         return USAGE["total"] if USAGE["day"] == _today() else 0
 
 
-# ---------- страница чата ----------
+# ---------- страница чата: замена md() (код с фигурными скобками больше не портится) ----------
 NEWMD = r"""function md(s){
  const k=[],bt=String.fromCharCode(96);
  s=esc(String(s||''));
@@ -699,7 +713,7 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
     if or_key and not app.is_cancelled(job):
         cands = [m for m in app.load() if m.get("provider") == "openrouter" and m.get("kind", "text") == "text"
                  and not is_blocked_model(m) and app.has_key(m) and not app.is_dead(m)
-                 and any(w in m["id"].lower() for w in ("vl", "vision", "gemma", "gemini", "gpt-4o", "gpt-4.1", "claude-3"))]
+                 and any(w in m["id"].lower() for w in ("vl", "vision", "gemma", "qwen3.8"))]
         if not cands:
             cands = [{"name": "OpenRouter Vision", "provider": "openrouter", "id": "openrouter/free", "kind": "text"}]
         content = [{"type": "text", "text": base_prompt}] + [
@@ -725,7 +739,7 @@ def _vision_answer(app, admin, job, task, history, atts, code, uname):
     return "Не удалось проанализировать фото (%s). Попробуйте позже." % last
 
 
-# ---------- офлайн-шпаргалка ----------
+# ---------- офлайн-шпаргалка: пока есть интернет ----------
 def _memorize_answer(app, admin, job, task, history, atts, code, uname):
     system = ("Ты помогаешь подготовить офлайн-шпаргалку. Разбери все вопросы, билеты, темы или приложенный текст/фото. "
               "Для КАЖДОГО вопроса или темы выведи строго пару строк:\n"
@@ -811,46 +825,16 @@ def _team_council(app, job, task, history, names, editor, rounds=1, lang="ru", a
             max_tokens=2400, allow_fallback=True, user_name=user_name)[0]
 
 
-# ---------- вызов GitHub Models ----------
-def _ask_github(app, m, system, prompt, lang="ru", max_tokens=1000, user_name=""):
-    tok = os.environ.get(app.KEYS.get("github", "GITHUB_MODELS_TOKEN"), "")
-    if not tok:
-        raise RuntimeError("Не задан GITHUB_MODELS_TOKEN")
-    url = app.BASES.get("github", EXTRA_BASES["github"]).rstrip("/") + "/chat/completions"
-    body = {
-        "model": m["id"],
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": app.with_now(system, lang, user_name)},
-            {"role": "user", "content": prompt},
-        ],
-    }
-    try:
-        d = app.post(url, {"Authorization": "Bearer " + tok}, body)
-        return (d["choices"][0]["message"].get("content") or "").strip()
-    except urllib.error.HTTPError as e:
-        err_txt = e.read().decode("utf-8", "ignore")[:240]
-        if e.code in (429, 502, 503, 504) and hasattr(app, "Soft"):
-            raise app.Soft("HTTP %d: %s" % (e.code, err_txt))
-        raise RuntimeError("HTTP %d: %s" % (e.code, err_txt))
-
-
-# ---------- проверка моделей одной кнопкой ----------
+# ---------- проверка всех моделей одной кнопкой ----------
 def _pause(app, name, seconds):
-    dead_for = getattr(app, "DEAD_FOR", 120)
-    app.DEAD[name] = time.time() + (seconds - dead_for)
+    """Пауза ровно на seconds секунд (app.DEAD хранит время так, что пауза = DEAD_FOR + (метка - сейчас))."""
+    app.DEAD[name] = time.time() + max(0, seconds - getattr(app, "DEAD_FOR", 120))
 
 
-def _test_all(app, provider=None):
+def _test_all(app):
     TEST.update(running=True, done=0, total=0)
     try:
-        ms = [
-            m for m in app.load()
-            if m.get("kind", "text") == "text"
-            and not is_blocked_model(m)
-            and app.has_key(m)
-            and (not provider or m.get("provider") == provider)
-        ]
+        ms = [m for m in app.load() if m.get("kind", "text") == "text" and not is_blocked_model(m) and app.has_key(m)]
         TEST["total"] = len(ms)
 
         def one(m):
@@ -865,7 +849,7 @@ def _test_all(app, provider=None):
                 _stat(app, m["name"], True, "OK (тест)")
             except Exception as ex:
                 msg = str(ex)[:120]
-                _pause(app, m["name"], 3600 if ("not a valid model id" in msg.lower() or "404" in msg or "unknown_model" in msg.lower()) else 300)
+                _pause(app, m["name"], 3600 if ("not a valid model id" in msg.lower() or "404" in msg) else 300)
                 _stat(app, m["name"], False, msg)
             finally:
                 TEST["done"] += 1
@@ -902,7 +886,6 @@ def _merged_models(app, orig_load):
         names.add(n)
         ids.add(i)
         out.append(x)
-
     for x in res:
         add(x)
     if MERGE_CODE_DEFAULTS:
@@ -923,36 +906,6 @@ def apply(app, admin=None):
     app.classify_local = classify_local
     app.has_profanity = has_profanity
 
-    orig_has_key = app.has_key
-
-    def has_key(m):
-        if is_blocked_model(m):
-            return False
-        if m.get("provider") == "github":
-            return bool(os.environ.get(app.KEYS.get("github", "GITHUB_MODELS_TOKEN"), ""))
-        return orig_has_key(m)
-
-    app.has_key = has_key
-
-    if admin is not None and callable(getattr(admin, "RAW_HAS_KEY", None)):
-        orig_raw_hk = admin.RAW_HAS_KEY
-
-        def raw_has_key(m):
-            if m.get("provider") == "github":
-                return bool(os.environ.get(app.KEYS.get("github", "GITHUB_MODELS_TOKEN"), ""))
-            return orig_raw_hk(m)
-
-        admin.RAW_HAS_KEY = raw_has_key
-
-    orig_ask_checked = app.ask_checked
-
-    def ask_checked(m, system, prompt, lang="ru", max_tokens=1000, user_name="", *a, **kw):
-        if m.get("provider") == "github":
-            return _ask_github(app, m, system, prompt, lang=lang, max_tokens=max_tokens, user_name=user_name)
-        return orig_ask_checked(m, system, prompt, lang, max_tokens=max_tokens, user_name=user_name, *a, **kw)
-
-    app.ask_checked = ask_checked
-
     orig_load = app.load
     app.load = lambda: _merged_models(app, orig_load)
 
@@ -972,7 +925,6 @@ def apply(app, admin=None):
         if getattr(_tl, "profile", "fast") == "code":
             prefs = CODE_PREF + list(prefs)
         return orig_pick(use_models, prefs)
-
     app.pick_live = pick_live
 
     orig_safe = app.safe
@@ -983,7 +935,6 @@ def apply(app, admin=None):
             if alt:
                 m = alt[0]
         return orig_safe(m, *a, **kw)
-
     app.safe = safe
 
     orig_gen = app.gen_image
@@ -993,7 +944,6 @@ def apply(app, admin=None):
         if m.get("provider") == "pollinations" and "seed=" not in u:
             u += "&seed=%d" % random.randint(1, 10 ** 9)
         return u
-
     app.gen_image = gen_image
 
     if admin is not None and hasattr(admin, "_rec_model"):
@@ -1005,7 +955,6 @@ def apply(app, admin=None):
             if ok is True and status == "OK (резерв)":
                 return orig_rec(name, ok=None, status=status, switched=False)
             return orig_rec(name, ok=ok, status=status, switched=switched)
-
         admin._rec_model = rec
 
     orig_run = app.run
@@ -1043,7 +992,6 @@ def apply(app, admin=None):
         finally:
             _tl.profile = "fast"
             job["done"] = True
-
     app.run = run
 
     orig_get, orig_post = app.H.do_GET, app.H.do_POST
@@ -1109,43 +1057,25 @@ def apply(app, admin=None):
         self.rfile = BytesIO(body)
         self.headers.replace_header("Content-Length", str(len(body)))
         return orig_post(self)
-
     app.H.do_GET, app.H.do_POST = do_get, do_post
 
     def cleaner():
         while True:
             time.sleep(600)
             _clean_jobs(app)
-
     threading.Thread(target=cleaner, daemon=True).start()
 
     if admin is not None:
         orig_act = admin.act
 
         def act(d):
-            if isinstance(d, dict):
-                a = d.get("action")
-                if a == "models_test":
-                    if not TEST["running"]:
-                        threading.Thread(target=_test_all, args=(app,), daemon=True).start()
-                    return {"ok": True}
-                if a == "models_test_provider":
-                    prov = str(d.get("provider") or "").strip()
-                    if not prov:
-                        raise ValueError("Укажите провайдер")
-                    if not TEST["running"]:
-                        threading.Thread(target=_test_all, args=(app, prov), daemon=True).start()
-                    return {"ok": True}
-                if a == "model_delete":
-                    del_name = str(d.get("name") or "").strip().lower()
-                    if del_name:
-                        USER_HIDDEN.add(del_name)
-                if a in ("models_reset", "models_seed_default"):
-                    USER_HIDDEN.clear()
+            if isinstance(d, dict) and d.get("action") == "models_test":
+                if not TEST["running"]:
+                    threading.Thread(target=_test_all, args=(app,), daemon=True).start()
+                return {"ok": True}
             res = orig_act(d)
             _prune_models(app, admin)
             return res
-
         admin.act = act
 
         orig_snapshot = admin.snapshot
@@ -1155,7 +1085,6 @@ def apply(app, admin=None):
             s["overview"].update(today=used_today(), limit_user=USER_LIMIT, testing=TEST["running"],
                                  test_done=TEST["done"], test_total=TEST["total"])
             return s
-
         admin.snapshot = snapshot
         if hasattr(admin, "ADMIN_PAGE"):
             admin.ADMIN_PAGE = patch_admin_page(admin.ADMIN_PAGE)
